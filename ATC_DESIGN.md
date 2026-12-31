@@ -313,7 +313,7 @@ Keep the lead in control of task scope, dependencies, expensive checks and publi
 
 The [implementation plan](IMPLEMENTATION_PLAN.md) starts with the Git primitives and a single end-to-end agent workflow. The [experiment](experiments/native-git.py) exercises the hidden dependency, protection of drafts and staged changes, revision pinning and sequential edits on a shared file. It uses ordinary files and a cache marker. It does not measure compiler performance or safe operation under arbitrary external writers.
 
-**Correctness and productivity are separate release decisions.** Run the [controlled swarm benchmark](BENCHMARK.md) against a matched Git control. Port four substantial, multi-file applications across Go, Rust, Elixir and TypeScript. Use Codex with one `gpt-6.2-sol` lead at `xhigh` and four `gpt-6.2-sol` workers at `high` in both arms. Smaller smoke tasks never enter the score. Include preparation, retries, failures and reviewer effort. Report regressions separately. Claim a speedup only after the predeclared quality and efficiency criteria pass.
+**Correctness and productivity are separate release decisions.** Run the [controlled swarm benchmark](BENCHMARK.md) against a matched Git control. Port four substantial, multi-file applications across Go, Rust, Elixir and TypeScript. Use Codex with one `gpt-6.2-sol` lead at `xhigh` and four `gpt-6.2-sol` workers at `high` in both arms. Smaller smoke tasks never enter the score. Include preparation, retries, failures and reviewer effort. Report regressions separately. Use at most ten live team runs for the initial comparison. Report observed differences and avoid broad claims from this small sample.
 
 ## Design choices
 

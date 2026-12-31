@@ -18,7 +18,7 @@ from codex_team import TEAM, validate_usage
 from fixtures import APPS, CASES, HERE, prepare, validate
 
 ARMS = ("control", "atc")
-MIN_PAIRS = 20
+MAX_RUNS = 10
 
 
 def save(path, data):
@@ -32,34 +32,41 @@ def fingerprint():
     return {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest() for name in files}
 
 
-def schedule(pairs, seed):
-    if pairs <= 0 or pairs % 2:
-        raise ValueError("Use a positive even number of pairs per workload")
+def schedule(runs, seed):
+    """Count team launches across the whole suite, including both arms."""
+    if type(runs) is not int or runs not in (8, MAX_RUNS) or len(CASES) != 4:
+        raise ValueError("Use 8 or 10 total team runs across the four applications")
     rng = random.Random(seed)
-    blocks = []
-    for case in CASES:
-        order = [ARMS, ARMS[::-1]] * (pairs // 2)
-        rng.shuffle(order)
-        for i, arms in enumerate(order):
-            blocks.append(dict(case=case, pair=i + 1, order=list(arms),
-                               seed=rng.getrandbits(31)))
-    rng.shuffle(blocks)
+    cases = list(CASES)
+    rng.shuffle(cases)
+    orders = [ARMS, ARMS[::-1]] * 2
+    rng.shuffle(orders)
+    blocks = [dict(case=case, pair=1, order=list(arms), seed=rng.getrandbits(31))
+              for case, arms in zip(cases, orders)]
+    if runs == MAX_RUNS:
+        repeat = rng.choice(blocks)
+        blocks.append(dict(case=repeat["case"], pair=2, order=repeat["order"][::-1],
+                           seed=rng.getrandbits(31)))
     return blocks
 
 
-def new_study(folder, pairs, seed, limit):
+def new_study(folder, runs, seed, limit):
     if limit < 1:
         raise ValueError("Time budget must be positive")
-    blocks = schedule(pairs, seed)
+    blocks = schedule(runs, seed)
     folder.mkdir(parents=True, exist_ok=False)
-    save(folder / "plan.json", dict(pairs=pairs, seed=seed, seconds=limit,
+    save(folder / "plan.json", dict(runs=runs, seed=seed, seconds=limit,
                                     team=TEAM, files=fingerprint(), blocks=blocks))
-    print(f"Planned {2 * len(blocks)} team runs. No agents launched.")
+    print(f"Planned {runs} team runs ({len(blocks)} matched pairs). No agents launched.")
+    if runs == MAX_RUNS:
+        print(f"Planned reverse-order repeat: {blocks[-1]['case']}")
 
 
 def load_plan(folder):
     plan = json.loads((folder / "plan.json").read_text())
-    if (plan["blocks"] != schedule(plan["pairs"], plan["seed"])
+    if "runs" not in plan:
+        raise ValueError("Old per-application plan. Create a new plan with a total run budget.")
+    if (plan["blocks"] != schedule(plan["runs"], plan["seed"])
             or plan["files"] != fingerprint() or plan["team"] != TEAM):
         raise ValueError("Schedule or benchmark files changed since planning")
     return plan
@@ -157,7 +164,7 @@ def ratios(pairs, limit):
     return [cost(1, metric) / cost(0, metric) for metric in ("seconds", "tokens")]
 
 
-def evaluate(pairs, limit, seed):
+def evaluate(pairs, limit):
     n = len(pairs)
     wins = [sum(row[i]["result"] == "ok" for row in pairs) for i in range(2)]
     summary = dict(pairs=n, accepted=dict(zip(ARMS, wins)), meets_target=False)
@@ -167,7 +174,6 @@ def evaluate(pairs, limit, seed):
         tokens = sum(pair[i]["tokens"] for pair in pairs)
         summary[arm] = dict(
             median_seconds=statistics.median(elapsed),
-            p95_seconds=elapsed[math.ceil(.95 * n) - 1],
             charged_seconds_per_success=charged / wins[i] if wins[i] else None,
             tokens_per_success=tokens / wins[i] if wins[i] else None,
             timeouts=sum(pair[i]["result"] == "timeout" for pair in pairs),
@@ -176,13 +182,9 @@ def evaluate(pairs, limit, seed):
     if not all(wins):
         return summary
     wall, tokens = ratios(pairs, limit)
-    rng = random.Random(seed)
-    samples = [ratios(rng.choices(pairs, k=n), limit) for _ in range(2000)]
-    upper = [sorted(s[i] if s else math.inf for s in samples)[1899] for i in range(2)]
-    summary.update(time_ratio=wall, token_ratio=tokens,
-                   upper95=[v if math.isfinite(v) else None for v in upper])
-    summary["meets_target"] = (n >= MIN_PAIRS and wins[1] >= wins[0] >= 0.9*n
-                               and wall <= 0.8 and tokens <= 0.85 and max(upper) < 1)
+    # One or two pairs per application cannot support a confidence interval.
+    summary.update(time_ratio=wall, token_ratio=tokens)
+    summary["meets_target"] = wins[1] == wins[0] == n and wall <= 0.8 and tokens <= 0.85
     return summary
 
 
@@ -202,16 +204,18 @@ def score(plan, rows):
             raise ValueError("Missing or invalid wall time or usage. No verdict.")
     for i in range(0, len(rows), 2):
         buckets[rows[i]["case"]].append(sorted(rows[i:i+2], key=lambda r: ARMS.index(r["arm"])))
-    scores = {case: evaluate(data, plan["seconds"], plan["seed"])
+    scores = {case: evaluate(data, plan["seconds"])
               for case, data in buckets.items()}
-    return dict(workloads=scores, all_meet_target=all(s["meets_target"] for s in scores.values()))
+    return dict(scope="descriptive_only", team_runs=len(rows), workloads=scores,
+                all_meet_target=all(s["meets_target"] for s in scores.values()))
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     sub = cli.add_subparsers(dest="action", required=True)
     planner = sub.add_parser("plan")
-    planner.add_argument("--pairs", type=int, required=True)
+    planner.add_argument("--runs", type=int, choices=(8, MAX_RUNS), default=MAX_RUNS,
+                         help="total team runs across both arms and all apps (default 10)")
     planner.add_argument("--seed", type=int, required=True)
     planner.add_argument("--seconds", type=int, required=True)
     runner = sub.add_parser("run")
@@ -222,7 +226,7 @@ if __name__ == "__main__":
     args = cli.parse_args()
     directory = args.folder.resolve()
     if args.action == "plan":
-        new_study(directory, args.pairs, args.seed, args.seconds)
+        new_study(directory, args.runs, args.seed, args.seconds)
     else:
         plan = load_plan(directory)
         if args.action == "run":

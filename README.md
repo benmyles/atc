@@ -45,6 +45,8 @@ atc depends 13 12 --preview
 
 ## Start here
 
+The [implementation prompt](START.md) is ready to give to a coding agent in this directory. It caps live benchmarking at ten team runs across the entire assignment.
+
 - [Product design](ATC_DESIGN.md) includes the agent interface, feedback loop, verification policy and example workflow.
 - [Native Git protocol](GIT_PROTOCOL.md) describes checkpoint admission, private storage, generation changes, recovery and export.
 - [Implementation plan](IMPLEMENTATION_PLAN.md) breaks the Go CLI into testable increments.

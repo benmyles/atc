@@ -51,14 +51,22 @@ Require a clean build, passing native tests, all eight required behavior groups,
 
 Normalize only declared incidental differences such as temporary path prefixes. Preserve output ordering where it is part of the contract. Require the judge to record case-level evidence, build logs and a blinded review rationale. Published artifacts must respect upstream licenses and notices.
 
-## Procedure and decision rule
+## Budget and interpretation
 
-1. Run an unscored, balanced pilot to establish practical limits, exercise the hidden tests and resolve tool availability. Check that both teams can complete the tasks. If either cannot, investigate comparability before freezing the protocol.
-2. Preregister the workload version, study seed, team settings, judge, token ceiling, wall limit, budget and thresholds. Enforce the token ceiling and isolation through the host. The controller enforces the wall limit. Schedule at least 20 pairs per application. Randomize the blocks and balance control-first and ATC-first within each app. Never run opposite arms concurrently on the same hardware.
-3. Start the clock immediately before launching the driver on a fresh source copy. Stop at submission, including team setup, preparation, all tool calls and retries. Exclude matching fixture preparation and independent judging from the primary time metric. Measure those separately. Keep the same grading budget in both arms.
-4. Count unsuccessful submissions at the full time limit. Sum measured tokens across all sessions including failures. Divide each arm's charged seconds and total tokens by its number of accepted submissions. Report the ATC/control ratios for both metrics. Resample whole matched pairs within each app 2,000 times for one-sided 95% upper bounds. These describe these tasks and conditions. They do not predict every project.
-5. **Proposed substantial improvement threshold per app** · At least 90% control acceptance, ATC acceptance at least as high, time ratio ≤ 0.80 and token ratio ≤ 0.85, with both upper bounds below 1. This means at least 20% less time and 15% fewer tokens per correct port. All four apps must qualify for the overall claim. Require the manual audit of model settings, correctness, scope and infrastructure as well as the automated score.
-6. Report failures and timeouts by cause, median and p95 latency, cost per accepted port, conflict retries, setup and verification overhead and reviewer intervention. Never drop a failed pair. A missing usage record, a crashed evaluator, an unmetered timeout or version mismatch makes the study inconclusive. Preserve it and fix the instrumentation before a fresh study.
+**Ten live team runs total.** A run is one team attempting one port. A matched pair uses two runs. The default schedule uses five pairs, ten leads and forty workers. The optional repair round resumes existing sessions and its time and tokens count toward that run.
+
+| Budget | Use |
+|---|---|
+| Runs 1–8 | One Git control and one ATC treatment on each of the four apps. Each arm goes first twice. |
+| Runs 9–10 | Repeat one app selected by the seed before seeing results. Reverse its order and use fresh sessions. Seed 71 selects ripgrep. |
+
+The ceiling covers this implementation effort, including any live pilot, failure, timeout or retry. Record each started team in a cumulative ledger across sessions. The planner enforces a maximum of ten per schedule. It cannot track spending across separate directories. Use offline simulations for rehearsal. If two runs were already spent, use `--runs 8` for the remaining four pairs. Never start a schedule that exceeds the remaining allowance. More live runs require separate approval.
+
+1. Test provisioning and grading offline. Freeze the build, workload versions, seed, prompts, judge, budgets and thresholds. Enforce the token ceiling on the host. Never run opposite arms concurrently on the same hardware.
+2. Start the clock immediately before the driver launches on a fresh source copy. Stop at submission. Include team setup, tools, coordination and retries. Measure fixture preparation and independent grading separately under identical conditions.
+3. Charge unsuccessful submissions the full time allowance and include every measured token. Divide charged seconds and tokens by accepted submissions in each arm. Report ATC/control ratios per app. When either arm has no successful submission, report counts and failures and leave the ratios undefined.
+4. The descriptive target for an app requires every submission in both arms to pass, a time ratio ≤ 0.80 and a token ratio ≤ 0.85. Report whether all four met the targets. Show the two ripgrep pairs individually as well as the combined ripgrep figures. Keep each app equally visible.
+5. Investigate regressions, conflicts and reviewer effort. Preserve failures and incomplete runs. Missing usage, invalid grading or changed settings make the study inconclusive. With one or two pairs per app, report observed differences only. These data cannot establish a statistically reliable speedup.
 
 ## Running the harness
 
@@ -71,10 +79,10 @@ python3 -B "$B/test_study.py" -v
 python3 -B "$B/codex_team.py" --describe
 python3 -B "$B/fixtures.py" fetch --cache "$LAB/cache"
 python3 -B "$B/fixtures.py" gojq --cache "$LAB/cache" --out "$LAB/example"
-python3 -B "$B/study.py" plan "$LAB/pilot" --pairs 2 --seconds 7200 --seed 71
+python3 -B "$B/study.py" plan "$LAB/study" --runs 10 --seconds 7200 --seed 71
 ```
 
-The pilot schedule has 16 team runs. A 20-pair study has **160 team runs and 800 distinct sessions**, before follow-up turns. Use the pilot to estimate costs before authorizing the full study. Use a new directory for every schedule.
+The example allocates the entire ten-run allowance. Omit `--runs` for the same default. Review `plan.json` and the estimated cost of up to 50 agent sessions before launching.
 
 ### Live runs require a working ATC build and an independent judge
 
@@ -94,8 +102,8 @@ A trusted evaluator is supplied as an executable with arguments `CASE PUBLIC_SEE
 Only the following `run` command launches teams and incurs model usage. The included tests use simulated events. The repository does not yet supply a production ATC binary or the independent application-specific evaluators.
 
 ```sh
-python3 -B "$B/study.py" run "$LAB/pilot" --cache "$LAB/cache" --judge "$JUDGE"
-python3 -B "$B/study.py" score "$LAB/pilot"
+python3 -B "$B/study.py" run "$LAB/study" --cache "$LAB/cache" --judge "$JUDGE"
+python3 -B "$B/study.py" score "$LAB/study"
 ```
 
-Each study directory retains the plan, harness hashes, per-arm usage, driver and judge logs, and ordered JSONL results. The host and judge must retain sanitized submissions and supporting evidence before their temporary directories are removed. A score below threshold exits 1. Pilot scores always fall below the minimum sample size.
+Each study directory retains the plan, harness hashes, per-arm usage, driver and judge logs, and ordered JSONL results. The host and judge must retain sanitized submissions and supporting evidence before their temporary directories are removed. The scorer marks the report `descriptive_only` and exits 1 if any observed target was missed. Keep the result even if a later build addresses the underlying issues.

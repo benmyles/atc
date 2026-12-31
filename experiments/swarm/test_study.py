@@ -9,7 +9,7 @@ import unittest
 from fixtures import CASES, prepare
 from port.reference import process
 from port_cases import cases, verify
-from study import accepted, schedule, score
+from study import accepted, load_plan, new_study, schedule, score
 
 GRADE = dict(clean_build=True, native_tests=True, standalone=True,
              cross_module_review=True, scope_preserved=True, implementation_files=10,
@@ -17,8 +17,8 @@ GRADE = dict(clean_build=True, native_tests=True, standalone=True,
              held_out_passed=110, held_out_total=110)
 
 
-def sample(pairs):
-    plan = dict(blocks=schedule(pairs, 17), seed=17, seconds=100)
+def sample(runs=10):
+    plan = dict(blocks=schedule(runs, 17), runs=runs, seed=17, seconds=100)
     rows = [dict(case=b["case"], pair=b["pair"], arm=arm, result="ok",
                  seconds=10 if arm == "control" else 7, grade=GRADE,
                  tokens=100 if arm == "control" else 80)
@@ -29,12 +29,31 @@ def sample(pairs):
 class StudyTests(unittest.TestCase):
     def test_balanced_app_pairs_only(self):
         self.assertEqual(set(CASES), {"gojq", "ripgrep", "credo", "commitlint"})
-        for case in CASES:
-            first = [b["order"][0] for b in schedule(20, 17) if b["case"] == case]
-            self.assertEqual(first.count("atc"), 10)
-            self.assertEqual(first.count("control"), 10)
-        with self.assertRaises(ValueError):
-            schedule(3, 17)
+        for seed in range(25):
+            blocks = schedule(10, seed)
+            self.assertEqual(blocks, schedule(10, seed))
+            self.assertEqual(len(blocks), 5)
+            self.assertEqual(blocks[:4], schedule(8, seed))
+            self.assertEqual({b["case"] for b in blocks[:4]}, set(CASES))
+            self.assertEqual(sum(b["order"][0] == "atc" for b in blocks[:4]), 2)
+            first = next(b for b in blocks[:4] if b["case"] == blocks[-1]["case"])
+            self.assertEqual(blocks[-1]["order"], first["order"][::-1])
+            self.assertEqual(blocks[-1]["pair"], 2)
+            self.assertNotEqual(blocks[-1]["seed"], first["seed"])
+        for count in (2, 5, 9, 11, 12, 160):
+            with self.assertRaises(ValueError):
+                schedule(count, 17)
+
+    def test_plan_budget_is_checked_before_launch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "study"
+            new_study(folder, 10, 17, 120)
+            plan = load_plan(folder)
+            self.assertEqual(plan["runs"], 10)
+            plan["blocks"].append(plan["blocks"][0])
+            (folder / "plan.json").write_text(json.dumps(plan))
+            with self.assertRaises(ValueError):
+                load_plan(folder)
 
     def test_quality_gate(self):
         self.assertTrue(accepted(GRADE))
@@ -42,11 +61,14 @@ class StudyTests(unittest.TestCase):
                              integration_scenarios=2, groups_passed=7, held_out_passed=109).items():
             self.assertFalse(accepted({**GRADE, k: value}))
 
-    def test_small_pilot_cannot_establish_speedup(self):
-        self.assertFalse(score(*sample(2))["all_meet_target"])
+    def test_short_study_is_descriptive(self):
+        result = score(*sample())
+        self.assertEqual(result["scope"], "descriptive_only")
+        self.assertEqual(result["team_runs"], 10)
+        self.assertNotIn("upper95", result["workloads"]["gojq"])
 
     def test_each_workload_must_pass(self):
-        plan, rows = sample(20)
+        plan, rows = sample()
         self.assertTrue(score(plan, rows)["all_meet_target"])
         for row in rows:
             if row["arm"] == "atc" and row["case"] == "credo":
@@ -56,15 +78,15 @@ class StudyTests(unittest.TestCase):
         self.assertAlmostEqual(result["workloads"]["credo"]["time_ratio"], 1.1)
 
     def test_failure_is_charged_and_blocks_quality_regression(self):
-        plan, rows = sample(20)
-        lost = next(r for r in rows if r["arm"] == "atc")
+        plan, rows = sample()
+        lost = next(r for r in rows if r["arm"] == "atc" and r["pair"] == 2)
         lost["result"] = "timeout"
         report = score(plan, rows)["workloads"][lost["case"]]
-        self.assertAlmostEqual(report["time_ratio"], (19 * 7 + 100) / 19 / 10)
+        self.assertAlmostEqual(report["time_ratio"], (7 + 100) / 10)
         self.assertFalse(report["meets_target"])
 
     def test_incomplete_data_refused(self):
-        plan, rows = sample(2)
+        plan, rows = sample()
         for bad in (rows[:-1], rows + rows[:1], [{**rows[0], "tokens": None}, *rows[1:]],
                     [{**rows[0], "result": "judge-timeout"}, *rows[1:]]):
             with self.assertRaises(ValueError):
