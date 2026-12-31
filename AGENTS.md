@@ -1,0 +1,39 @@
+# Working on ATC
+
+ATC is a local coordinator for coding agents in a shared checkout. This repository currently contains the design and runnable experiments. The production CLI is still to be implemented. Use ordinary development tools while building it. A command shown in the proposal is a target interface. Contributors can work before the CLI is built.
+
+## Start here
+
+- Read [README.md](README.md) and the relevant section of [ATC_DESIGN.md](ATC_DESIGN.md).
+- For changes to storage, checkout ownership, integration or export, read [GIT_PROTOCOL.md](GIT_PROTOCOL.md).
+- Follow the acceptance cases for your increment in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
+- For swarm or performance work, read [BENCHMARK.md](BENCHMARK.md). Keep executable fixtures, scoring rules, sample commands and the documentation consistent.
+
+## Development boundaries
+
+- Build the product as a Go CLI using SQLite and the installed Git executable. Keep the Python experiments independently runnable with the standard library. The worker-facing interface is `atc`.
+- Check the existing working tree before editing. Preserve user edits and unrelated drafts. Exercise Git writes in disposable repositories and keep test state outside real checkouts. Never use destructive cleanup on the live project.
+- Keep task identity stable across handoffs and restacks. Scope claims to checkout, session and generation. Treat expired or interrupted edits as drafts needing review.
+- Capture only owned, reviewed bytes. Test same-file contamination, pre-existing human changes, additions and deletions. Refuse ambiguous selections. A release frees claims. A checkpoint records a private local revision. Neither authorizes publication.
+- Retain immutable Git objects before making them visible in SQLite. Keep transactions short. Use generation comparisons and idempotent recovery. Never retry an ambiguous history update blindly.
+- Pin the specific input revision before acknowledging a check. Keep command success, input integrity and current applicability separate. Keep live development dependencies separate from the verification installation.
+- Keep agent adapters small. Prefer explicit argument arrays, structured events and reproducible results. Avoid leaking private file contents, credentials or prompts into logs.
+- Keep design changes, implementation and experiments distinguishable. Report what you ran and which assumptions remain untested.
+
+## Everyday validation
+
+Run from the repository root. These commands need Python 3.12 or newer and a recent Git. They use local temporary data and no paid inference.
+
+```sh
+python3 -I experiments/native-git.py
+python3 -B experiments/swarm/test_study.py -v
+python3 -B experiments/swarm/codex_team.py --describe
+```
+
+Once the Go module exists, run `gofmt` on edited Go files, `go vet ./...` and `go test -race ./...`. Include fault injection for changes to the checkpoint or runner protocol. An experiment passing is evidence for its tested cases only.
+
+## Benchmark discipline
+
+Both arms use Codex with one `gpt-6.2-sol` lead at `xhigh` and four `gpt-6.2-sol` workers at `high`. The Git control and ATC treatment must receive the same source tree, application contract, tools, time allowance, worker count and grading criteria. The control uses normal Git. Treatment workers use ATC for all version control. Do not silently substitute models, effort, agents or missing tools.
+
+Run paid swarms only as part of an explicitly requested benchmark, with a real ATC build, authorized budget, isolated execution and an independent evaluator. Keep the full four-application port suite separate from repairs, smoke tests and simulated runs. Never train on held-out cases, remove losing trials, or relax the threshold after seeing results. Report per-application correctness, time and tokens, including failed attempts. An honest negative or inconclusive result is useful.

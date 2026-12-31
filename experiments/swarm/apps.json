@@ -1,0 +1,118 @@
+{
+  "gojq": {
+    "repository": "itchyny/gojq",
+    "release": "v0.12.17",
+    "commit": "f4c2cfe4c7ef54436cc791250bc66cf33dc44c7b",
+    "sha256": "76dc26e8a629d39762e38d3cfbed690d9d73a6a611af1b5935aeb196a8d99009",
+    "source": "Go",
+    "target": "Rust",
+    "pattern": "(?:[^/]+|cli/[^/]+|cmd/gojq/main)\\.go",
+    "exclude": [
+      "builtin.go",
+      "parser.go"
+    ],
+    "files": 34,
+    "lines": 10198,
+    "goal": "Build a jq-compatible stream processor with a native parser, compiler and runtime. Support the public JSON and raw-text CLI. Exclude YAML, network modules and debug builds.",
+    "contracts": [
+      "CLI flags, stdin, multiple input files, filters from files and exit status",
+      "JSON token streams, raw input, slurp and command-line variables",
+      "Query lexer, grammar, operator precedence and location-aware diagnostics",
+      "Field access, iteration, indexing, slicing, array and object construction",
+      "Pipelines, recursive descent, conditionals, optional expressions and error handling",
+      "Lexical scopes, user functions, reduce, foreach, local imports and includes",
+      "Numeric and string operators, comparisons, select, map, sort, group_by, unique and path updates",
+      "Raw, compact, indented and sorted output, streaming results and runtime errors"
+    ],
+    "tests": [
+      "cargo test --locked",
+      "cargo build --release --locked"
+    ],
+    "entry": "target/release/gojq"
+  },
+  "ripgrep": {
+    "repository": "BurntSushi/ripgrep",
+    "release": "14.1.1",
+    "commit": "4649aa9700619f94cf9c66876e9549d83420e16c",
+    "sha256": "0e815611527b663310e024ea73e0672c8f6a4fa277207037affad1d8905f515c",
+    "source": "Rust",
+    "target": "Go",
+    "pattern": "(?:crates|src)/.*\\.rs",
+    "exclude": [],
+    "files": 87,
+    "lines": 45298,
+    "goal": "Build a directory-search CLI for Linux. Accept the reference flags for the features below. Exclude PCRE2, compressed input, shell completions and terminal color.",
+    "contracts": [
+      "CLI parsing, flag precedence, pattern files and invalid flag diagnostics",
+      "Recursive walking, explicit files, stdin, symlinks, hidden files and max depth",
+      "Nested ignore files, negation, glob overrides and file type filtering",
+      "Literals, regular expressions, multiple patterns, case and word boundaries",
+      "Unicode and byte offsets, CRLF, binary files and empty matches",
+      "Before and after context, inverted matching, counts and files with matches",
+      "Capture substitutions, multiline search and match limits",
+      "Plain and JSON output, stable sorting, exit status and partial I/O failures"
+    ],
+    "tests": [
+      "go test -count=1 ./...",
+      "go build -o bin/rg ./cmd/rg"
+    ],
+    "entry": "bin/rg"
+  },
+  "credo": {
+    "repository": "rrrene/credo",
+    "release": "v1.7.12",
+    "commit": "f731459d4fb5c3359303e99fde9fa1e51d6fbea9",
+    "sha256": "3807a250423708fbb2452b182ce25ea0c0e4e02286f43c07f139c7c9b5e80882",
+    "source": "Elixir",
+    "target": "TypeScript",
+    "pattern": "lib/.*\\.ex",
+    "exclude": [],
+    "files": 247,
+    "lines": 28771,
+    "goal": "Build a standalone Elixir linter. Implement the named checks, project analysis and diagnostics in TypeScript. An approved syntax parser is permitted. Exclude plugins and arbitrary Elixir execution.",
+    "contracts": [
+      "CLI analysis of paths, globs and stdin, file exclusions and invalid input",
+      "Configuration layering for the evaluator's declarative settings, disabled checks and priorities",
+      "Elixir syntax traversal, source offsets, modules, nested scopes, comments and heredocs",
+      "Design TagTODO and TagFIXME, Warning Dbg, IExPry and IoInspect",
+      "Readability MaxLineLength, TrailingWhiteSpace, RedundantBlankLines, Semicolons and LargeNumbers",
+      "Readability FunctionNames, ModuleNames, ModuleDoc, AliasOrder and VariableNames",
+      "Refactor FunctionArity, Nesting, CyclomaticComplexity, LongQuoteBlocks and NegatedConditionsInUnless",
+      "Inline suppression, strict mode, filtering, stable issue sorting, text and JSON output and exit status"
+    ],
+    "tests": [
+      "npm ci --offline",
+      "npm run build",
+      "npm test"
+    ],
+    "entry": "node dist/cli.js"
+  },
+  "commitlint": {
+    "repository": "conventional-changelog/commitlint",
+    "release": "v19.8.1",
+    "commit": "3c302008cabeb0b08cd246b2417a51a9d745a918",
+    "sha256": "83bd624e9f9a1a55cbaa43edb0496a2104dc7619ed9e3277400d7faff26f4ab7",
+    "source": "TypeScript",
+    "target": "Elixir",
+    "pattern": "@commitlint/.*/src/.*\\.ts",
+    "exclude": [],
+    "files": 113,
+    "lines": 5338,
+    "goal": "Build a native Conventional Commits linter and CLI. Port the rule set and configuration path below. Exclude interactive prompts, JavaScript plugins and arbitrary JavaScript configuration.",
+    "contracts": [
+      "CLI flags, stdin, message files, batches and revision-range input on supplied local histories",
+      "Conventional header, scope, breaking marker, body, footers and trailers",
+      "Declarative JSON configuration discovery, local extends, cycle detection and overrides",
+      "Default ignores, merge and revert handling, comments and whitespace",
+      "All built-in synchronous message rules in @commitlint/rules, with severity and inversion",
+      "Validation of rule names, invalid options, multiple scopes and conventional configuration",
+      "Public lint API, custom messages, warnings and strict-mode exits",
+      "Text and machine-readable reporting, invalid inputs, per-commit and aggregate results"
+    ],
+    "tests": [
+      "MIX_ENV=test mix test",
+      "MIX_ENV=prod mix escript.build"
+    ],
+    "entry": "./commitlint"
+  }
+}

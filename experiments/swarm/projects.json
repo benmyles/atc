@@ -1,0 +1,151 @@
+{
+  "go": {
+    "language": "Go",
+    "repository": "prometheus/prometheus",
+    "release": "v3.5.0",
+    "commit": "8be3a9560fbdd18a94dedec4b747c35178177202",
+    "sha256": "d34494b43713666b4a7bfe20ab7446d1efa59f4b790ba7e751b38234564f19af",
+    "task": "Restore PromQL escape validation and canonical and multiline expression formatting.",
+    "setup": [
+      "go mod download"
+    ],
+    "test": [
+      "go test -count=1 ./promql/..."
+    ],
+    "repairs": [
+      {
+        "file": "promql/parser/lex.go",
+        "name": "lexEscape",
+        "first": 750,
+        "last": 799,
+        "stub": "\t_ = unicode.MaxRune\n\tpanic(\"ATC_REPAIR\")"
+      },
+      {
+        "file": "promql/parser/printer.go",
+        "name": "VectorSelector.String",
+        "first": 298,
+        "last": 332,
+        "stub": "\t_, _ = sort.Strings, labels.MetricName\n\tpanic(\"ATC_REPAIR\")"
+      },
+      {
+        "file": "promql/parser/prettier.go",
+        "name": "BinaryExpr.Pretty",
+        "first": 68,
+        "last": 79,
+        "stub": "\tpanic(\"ATC_REPAIR\")"
+      }
+    ]
+  },
+  "rust": {
+    "language": "Rust",
+    "repository": "BurntSushi/ripgrep",
+    "release": "14.1.1",
+    "commit": "4649aa9700619f94cf9c66876e9549d83420e16c",
+    "sha256": "0e815611527b663310e024ea73e0672c8f6a4fa277207037affad1d8905f515c",
+    "task": "Restore recursive glob parsing, gitignore rule ingestion and capture substitution.",
+    "setup": [
+      "cargo fetch --locked"
+    ],
+    "test": [
+      "cargo test --locked -p globset -p ignore -p grep-matcher -p ripgrep"
+    ],
+    "repairs": [
+      {
+        "file": "crates/globset/src/glob.rs",
+        "name": "parse_star",
+        "first": 850,
+        "last": 907,
+        "stub": "        todo!(\"ATC_REPAIR\")"
+      },
+      {
+        "file": "crates/ignore/src/gitignore.rs",
+        "name": "GitignoreBuilder::add_line",
+        "first": 441,
+        "last": 515,
+        "stub": "        todo!(\"ATC_REPAIR\")"
+      },
+      {
+        "file": "crates/matcher/src/interpolate.rs",
+        "name": "interpolate",
+        "first": 23,
+        "last": 55,
+        "stub": "    todo!(\"ATC_REPAIR\")"
+      }
+    ]
+  },
+  "elixir": {
+    "language": "Elixir",
+    "repository": "elixir-ecto/ecto",
+    "release": "v3.13.3",
+    "commit": "941bd106c616d11a76d2658c7112673040574b30",
+    "sha256": "4632c2bdbd83ee04da35f744bb0e3c0ca445b874da21b004bd8f1e360ba1e9f3",
+    "task": "Restore numeric changeset validation, UUID binary serialization and date casting.",
+    "setup": [
+      "MIX_ENV=test mix deps.get --only test --check-locked"
+    ],
+    "test": [
+      "MIX_ENV=test mix test"
+    ],
+    "repairs": [
+      {
+        "file": "lib/ecto/changeset.ex",
+        "name": "validate_number/3",
+        "first": 3250,
+        "last": 3290,
+        "stub": "    raise \"ATC_REPAIR\""
+      },
+      {
+        "file": "lib/ecto/uuid.ex",
+        "name": "dump/1",
+        "first": 112,
+        "last": 119,
+        "stub": "    raise \"ATC_REPAIR\""
+      },
+      {
+        "file": "lib/ecto/type.ex",
+        "name": "cast_date/1",
+        "first": 1058,
+        "last": 1067,
+        "stub": "    raise \"ATC_REPAIR\""
+      }
+    ]
+  },
+  "ts": {
+    "language": "TypeScript",
+    "repository": "microsoft/TypeScript",
+    "release": "v5.9.3",
+    "commit": "c63de15a992d37f0d6cec03ac7631872838602cb",
+    "sha256": "bfce164d0d86da62a2b79c2585a7e0fc08ff8d15ce9c87748a756de4960531e8",
+    "task": "Restore keyed binary search, path normalization and string scanning in the compiler.",
+    "setup": [
+      "npm ci"
+    ],
+    "test": [
+      "npm run build",
+      "npm test"
+    ],
+    "repairs": [
+      {
+        "file": "src/compiler/core.ts",
+        "name": "binarySearchKey",
+        "first": 1203,
+        "last": 1224,
+        "stub": "    throw new Error(\"ATC_REPAIR\");"
+      },
+      {
+        "file": "src/compiler/path.ts",
+        "name": "reducePathComponents",
+        "first": 539,
+        "last": 556,
+        "stub": "    throw new Error(\"ATC_REPAIR\");"
+      },
+      {
+        "file": "src/compiler/scanner.ts",
+        "name": "scanString",
+        "first": 1423,
+        "last": 1455,
+        "stub": "        throw new Error(\"ATC_REPAIR\");"
+      }
+    ]
+  }
+}
