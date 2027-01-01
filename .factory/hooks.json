@@ -1,0 +1,48 @@
+{
+  "PostToolUse": [
+    {
+      "hooks": [
+        {
+          "command": "'/home/ben/.local/bin/atc' hook droid",
+          "timeout": 15,
+          "type": "command"
+        }
+      ],
+      "matcher": "^(Execute|Read|Create|Edit|ApplyPatch)$"
+    }
+  ],
+  "PreToolUse": [
+    {
+      "hooks": [
+        {
+          "command": "'/home/ben/.local/bin/atc' hook droid",
+          "timeout": 15,
+          "type": "command"
+        }
+      ],
+      "matcher": "^(Execute|Read|Create|Edit|ApplyPatch)$"
+    }
+  ],
+  "SessionEnd": [
+    {
+      "hooks": [
+        {
+          "command": "'/home/ben/.local/bin/atc' hook droid",
+          "timeout": 15,
+          "type": "command"
+        }
+      ]
+    }
+  ],
+  "SubagentStop": [
+    {
+      "hooks": [
+        {
+          "command": "'/home/ben/.local/bin/atc' hook droid",
+          "timeout": 15,
+          "type": "command"
+        }
+      ]
+    }
+  ]
+}

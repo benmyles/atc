@@ -1,0 +1,6 @@
+[quick]
+command = ["go", "vet", "./..."]
+
+[checks.all]
+command = ["go", "test", "-race", "-count=1", "-timeout=14m", "./..."]
+timeout_seconds = 1200

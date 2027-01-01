@@ -1,0 +1,50 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "'/home/ben/.local/bin/atc' hook claude",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "^(Bash|PowerShell|Read|Edit|MultiEdit|Write|NotebookEdit)$"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "'/home/ben/.local/bin/atc' hook claude",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "^(Bash|PowerShell|Read|Edit|MultiEdit|Write|NotebookEdit)$"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "'/home/ben/.local/bin/atc' hook claude",
+            "timeout": 15,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "command": "'/home/ben/.local/bin/atc' hook claude",
+            "timeout": 15,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}

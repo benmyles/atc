@@ -1,0 +1,50 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "'/home/ben/.local/bin/atc' hook codex",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "^(Bash|apply_patch|Read|Edit|MultiEdit|Write)$"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "'/home/ben/.local/bin/atc' hook codex",
+            "timeout": 15,
+            "type": "command"
+          }
+        ],
+        "matcher": "^(Bash|apply_patch|Read|Edit|MultiEdit|Write)$"
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "'/home/ben/.local/bin/atc' hook codex",
+            "timeout": 15,
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "command": "'/home/ben/.local/bin/atc' hook codex",
+            "timeout": 15,
+            "type": "command"
+          }
+        ]
+      }
+    ]
+  }
+}

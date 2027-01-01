@@ -4,6 +4,8 @@ ATC is a local coordinator for coding agents in a shared checkout. The Go CLI li
 
 ## Start here
 
+- Run `atc doctor --json` if ATC is installed. In an initialized checkout, use the installed `atc` on `PATH` for coordination and version control. Check `atc status`, start your assigned task and claim exact paths before editing. Review `atc diff --mine` before checkpointing. See `atc help lead` and `atc help worker` for the workflow.
+- Exercise development builds such as `bin/atc` in disposable repositories with separate state. Keep the installed coordinator stable while workers are active.
 - Read [README.md](README.md) and the relevant section of [ATC_DESIGN.md](ATC_DESIGN.md).
 - For changes to storage, checkout ownership, integration or export, read [GIT_PROTOCOL.md](GIT_PROTOCOL.md).
 - Follow the acceptance cases for your increment in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
