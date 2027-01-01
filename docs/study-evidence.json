@@ -1,0 +1,1231 @@
+{
+  "scope": "observations_by_build",
+  "overall_verdict": "withheld_build_changed",
+  "team_runs": 10,
+  "seed": 71,
+  "wall_seconds": 7200,
+  "schedule_complete": false,
+  "team": {
+    "harness": "codex exec",
+    "model": "gpt-6.2-sol",
+    "effort": {
+      "lead": "xhigh",
+      "W1": "high",
+      "W2": "high",
+      "W3": "high",
+      "W4": "high"
+    }
+  },
+  "targets": {
+    "time_ratio": 0.8,
+    "token_ratio": 0.85,
+    "all_correct": true
+  },
+  "builds": {
+    "initial": {
+      "atc": "21dfefd2414c64a616a1fa000e755ed7c743dac005583731a615c506fd44166c",
+      "freeze": "818d2b3f2d229d88f6b1caa45814cc36a122a4c2b70c96f83024a16aaf0765f4",
+      "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+      "codex": "codex-cli 0.180.0",
+      "token_limit": 5000000
+    },
+    "continuation": {
+      "atc": "216810326cc2aeb8f8980e46d422c1ae36aea32bdef59fb12d3cc5307677c2b8",
+      "freeze": "f89e9a488ed7c6f749693c545c661cafb04a404661b14846970f1b84679a53bd",
+      "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+      "codex": "codex-cli 0.180.0",
+      "token_limit": 5000000
+    }
+  },
+  "trials": [
+    {
+      "ordinal": 1,
+      "case": "ripgrep",
+      "arm": "atc",
+      "pair": 1,
+      "result": "failed",
+      "seconds": 307.14313978599967,
+      "fixture_seconds": 0.03893509099998482,
+      "setup_seconds": 0.03282398999999714,
+      "judge_seconds": 13.600622716000544,
+      "review_seconds": 0,
+      "contention_signals": 0,
+      "tokens": 3026069,
+      "cost_microusd": null,
+      "limit": null,
+      "fault": null,
+      "observed_tokens": 3026069,
+      "charged_seconds": 7200,
+      "metered_turns": 6,
+      "roles_with_responses": [
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "lead"
+      ],
+      "input_tokens": 3006794,
+      "output_tokens": 19275,
+      "command_count": 161,
+      "grade": {
+        "clean_build": false,
+        "native_tests": false,
+        "standalone": false,
+        "cross_module_review": false,
+        "scope_preserved": false,
+        "implementation_files": 0,
+        "subsystems": 0,
+        "integration_scenarios": 0,
+        "groups_passed": 0,
+        "held_out_passed": 0,
+        "held_out_total": 139
+      },
+      "coordination": {
+        "checkpoints": 0,
+        "tasks_checked": 0,
+        "workspace_checked": false,
+        "clean": true,
+        "review_required": true,
+        "command_signals": {
+          "git": 0,
+          "atc": 104
+        },
+        "unavailable": null
+      },
+      "conditions": {
+        "protocol": 2,
+        "public_seed": "565540473",
+        "input_sha256": "20a2232cbec446b89c02a3ceabcc9fe316b3ecb166357a2340434e6cb831062f",
+        "host_sha256": "6eff5c825e3ac32926e83bb0ebe1edb74ea38b09a746a199c33b98bdff923687",
+        "files_sha256": "04b1e6a342b21fbdd459c71475eb7c8eb1c89e04f5e8187a8b55a78d4ecbef9c",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 25
+          },
+          "W1": {
+            "effort": "high",
+            "responses": 18
+          },
+          "W2": {
+            "effort": "high",
+            "responses": 15
+          },
+          "W3": {
+            "effort": "high",
+            "responses": 15
+          },
+          "W4": {
+            "effort": "high",
+            "responses": 12
+          }
+        }
+      },
+      "cached_input_tokens": 2778356,
+      "reasoning_output_tokens": 5860,
+      "metered_responses": 85,
+      "stages": [
+        {
+          "stage": "planning",
+          "seconds": 166.390669669,
+          "tokens": 815349,
+          "cached_input_tokens": 752627,
+          "output_tokens": 7350,
+          "responses": 18,
+          "commands": 31
+        },
+        {
+          "stage": "implementation",
+          "seconds": 105.635981826,
+          "tokens": 1724247,
+          "cached_input_tokens": 1547800,
+          "output_tokens": 10633,
+          "responses": 60,
+          "commands": 118
+        },
+        {
+          "stage": "integration",
+          "seconds": 34.978321294,
+          "tokens": 486473,
+          "cached_input_tokens": 477929,
+          "output_tokens": 1292,
+          "responses": 7,
+          "commands": 12
+        }
+      ]
+    },
+    {
+      "ordinal": 2,
+      "case": "ripgrep",
+      "arm": "control",
+      "pair": 1,
+      "result": "timeout",
+      "seconds": 761.501768563,
+      "fixture_seconds": 0.049633166000603524,
+      "setup_seconds": 0.04011118200014607,
+      "judge_seconds": 0,
+      "review_seconds": 0,
+      "contention_signals": 0,
+      "tokens": 5033420,
+      "cost_microusd": null,
+      "limit": "tokens",
+      "fault": null,
+      "observed_tokens": 5033420,
+      "charged_seconds": 7200,
+      "metered_turns": 4,
+      "roles_with_responses": [
+        "W1",
+        "W2",
+        "W4",
+        "lead"
+      ],
+      "input_tokens": 4959206,
+      "output_tokens": 74214,
+      "command_count": 35,
+      "coordination": {
+        "checkpoints": null,
+        "tasks_checked": null,
+        "workspace_checked": null,
+        "clean": null,
+        "review_required": null,
+        "command_signals": {
+          "git": 21,
+          "atc": 0
+        },
+        "unavailable": null
+      },
+      "conditions": {
+        "protocol": 2,
+        "public_seed": "565540473",
+        "input_sha256": "20a2232cbec446b89c02a3ceabcc9fe316b3ecb166357a2340434e6cb831062f",
+        "host_sha256": "6eff5c825e3ac32926e83bb0ebe1edb74ea38b09a746a199c33b98bdff923687",
+        "files_sha256": "04b1e6a342b21fbdd459c71475eb7c8eb1c89e04f5e8187a8b55a78d4ecbef9c",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 22
+          },
+          "W1": {
+            "effort": "high",
+            "responses": 23
+          },
+          "W2": {
+            "effort": "high",
+            "responses": 22
+          },
+          "W4": {
+            "effort": "high",
+            "responses": 27
+          }
+        }
+      },
+      "cached_input_tokens": 4647169,
+      "reasoning_output_tokens": 15249,
+      "metered_responses": 94
+    },
+    {
+      "ordinal": 3,
+      "case": "gojq",
+      "arm": "atc",
+      "pair": 1,
+      "result": "timeout",
+      "seconds": 665.7274833569991,
+      "fixture_seconds": 0.016681862000041292,
+      "setup_seconds": 0.06676126899947121,
+      "judge_seconds": 0,
+      "review_seconds": 0,
+      "contention_signals": 0,
+      "tokens": 5058512,
+      "cost_microusd": null,
+      "limit": "tokens",
+      "fault": null,
+      "observed_tokens": 5058512,
+      "charged_seconds": 7200,
+      "metered_turns": 5,
+      "roles_with_responses": [
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "lead"
+      ],
+      "input_tokens": 4979951,
+      "output_tokens": 78561,
+      "command_count": 42,
+      "coordination": {
+        "checkpoints": null,
+        "tasks_checked": null,
+        "workspace_checked": null,
+        "clean": null,
+        "review_required": null,
+        "command_signals": {
+          "git": 0,
+          "atc": 22
+        },
+        "unavailable": null
+      },
+      "conditions": {
+        "protocol": 2,
+        "public_seed": "186281606",
+        "input_sha256": "52d3d0ae5f88ba02f045c21bc14bff2bbd3a2778ff24d851159ad2f69d6de6a7",
+        "host_sha256": "c75904e696d2709f726fb0e1e221f8d1280a852f5d009c32dd537d746acd05d3",
+        "files_sha256": "10bbd2c6628444d8ec7a020554df3f4bad8bdd2ed827c5fcf0d1acda6aef44d1",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 26
+          },
+          "W1": {
+            "effort": "high",
+            "responses": 23
+          },
+          "W2": {
+            "effort": "high",
+            "responses": 20
+          },
+          "W3": {
+            "effort": "high",
+            "responses": 21
+          },
+          "W4": {
+            "effort": "high",
+            "responses": 21
+          }
+        }
+      },
+      "cached_input_tokens": 4654532,
+      "reasoning_output_tokens": 15953,
+      "metered_responses": 111
+    },
+    {
+      "ordinal": 4,
+      "case": "gojq",
+      "arm": "control",
+      "pair": 1,
+      "result": "timeout",
+      "seconds": 747.8593873099999,
+      "fixture_seconds": 0.01853521399971214,
+      "setup_seconds": 0.06786471300074481,
+      "judge_seconds": 0,
+      "review_seconds": 0,
+      "contention_signals": 0,
+      "tokens": 5007793,
+      "cost_microusd": null,
+      "limit": "tokens",
+      "fault": null,
+      "observed_tokens": 5007793,
+      "charged_seconds": 7200,
+      "metered_turns": 5,
+      "roles_with_responses": [
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "lead"
+      ],
+      "input_tokens": 4916624,
+      "output_tokens": 91169,
+      "command_count": 33,
+      "coordination": {
+        "checkpoints": null,
+        "tasks_checked": null,
+        "workspace_checked": null,
+        "clean": null,
+        "review_required": null,
+        "command_signals": {
+          "git": 17,
+          "atc": 0
+        },
+        "unavailable": null
+      },
+      "conditions": {
+        "protocol": 2,
+        "public_seed": "186281606",
+        "input_sha256": "52d3d0ae5f88ba02f045c21bc14bff2bbd3a2778ff24d851159ad2f69d6de6a7",
+        "host_sha256": "c75904e696d2709f726fb0e1e221f8d1280a852f5d009c32dd537d746acd05d3",
+        "files_sha256": "10bbd2c6628444d8ec7a020554df3f4bad8bdd2ed827c5fcf0d1acda6aef44d1",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 23
+          },
+          "W1": {
+            "effort": "high",
+            "responses": 20
+          },
+          "W2": {
+            "effort": "high",
+            "responses": 17
+          },
+          "W3": {
+            "effort": "high",
+            "responses": 19
+          },
+          "W4": {
+            "effort": "high",
+            "responses": 19
+          }
+        }
+      },
+      "cached_input_tokens": 4562308,
+      "reasoning_output_tokens": 15200,
+      "metered_responses": 98
+    },
+    {
+      "ordinal": 5,
+      "case": "commitlint",
+      "arm": "control",
+      "pair": 1,
+      "result": "invalid",
+      "seconds": 137.3260956260001,
+      "fixture_seconds": 0.1314760479999677,
+      "setup_seconds": null,
+      "judge_seconds": 0,
+      "review_seconds": 0,
+      "contention_signals": 0,
+      "tokens": null,
+      "cost_microusd": null,
+      "limit": null,
+      "fault": "ValueError",
+      "observed_tokens": 267079,
+      "charged_seconds": null,
+      "metered_turns": 1,
+      "roles_with_responses": [
+        "lead"
+      ],
+      "input_tokens": 261395,
+      "output_tokens": 5684,
+      "command_count": 0,
+      "conditions": {
+        "protocol": 2,
+        "public_seed": "428398618",
+        "input_sha256": "6a0c4183b582026e66dc13d41548e51e071ed1da083896ed9c8f72d2450eaf13",
+        "host_sha256": "c75904e696d2709f726fb0e1e221f8d1280a852f5d009c32dd537d746acd05d3",
+        "files_sha256": "10bbd2c6628444d8ec7a020554df3f4bad8bdd2ed827c5fcf0d1acda6aef44d1",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 9
+          }
+        }
+      },
+      "cached_input_tokens": 223065,
+      "reasoning_output_tokens": 3659,
+      "metered_responses": 9
+    }
+  ],
+  "pairs": [
+    {
+      "case": "ripgrep",
+      "pair": 1,
+      "first": "atc",
+      "build": "initial",
+      "pairs": 1,
+      "accepted": {
+        "control": 0,
+        "atc": 0
+      },
+      "meets_target": false,
+      "coordination_review_required": true,
+      "control": {
+        "median_seconds": 761.501768563,
+        "total_charged_seconds": 7200,
+        "total_tokens": 5033420,
+        "charged_seconds_per_success": null,
+        "tokens_per_success": null,
+        "timeouts": 1,
+        "failures": 0,
+        "total_fixture_seconds": 0.049633166000603524,
+        "total_setup_seconds": 0.04011118200014607,
+        "total_judge_seconds": 0,
+        "total_review_seconds": 0,
+        "total_contention_signals": 0
+      },
+      "atc": {
+        "median_seconds": 307.14313978599967,
+        "total_charged_seconds": 7200,
+        "total_tokens": 3026069,
+        "charged_seconds_per_success": null,
+        "tokens_per_success": null,
+        "timeouts": 0,
+        "failures": 1,
+        "total_fixture_seconds": 0.03893509099998482,
+        "total_setup_seconds": 0.03282398999999714,
+        "total_judge_seconds": 13.600622716000544,
+        "total_review_seconds": 0,
+        "total_contention_signals": 0
+      },
+      "status": "no_ratio"
+    },
+    {
+      "case": "gojq",
+      "pair": 1,
+      "first": "atc",
+      "build": "continuation",
+      "pairs": 1,
+      "accepted": {
+        "control": 0,
+        "atc": 0
+      },
+      "meets_target": false,
+      "coordination_review_required": false,
+      "control": {
+        "median_seconds": 747.8593873099999,
+        "total_charged_seconds": 7200,
+        "total_tokens": 5007793,
+        "charged_seconds_per_success": null,
+        "tokens_per_success": null,
+        "timeouts": 1,
+        "failures": 0,
+        "total_fixture_seconds": 0.01853521399971214,
+        "total_setup_seconds": 0.06786471300074481,
+        "total_judge_seconds": 0,
+        "total_review_seconds": 0,
+        "total_contention_signals": 0
+      },
+      "atc": {
+        "median_seconds": 665.7274833569991,
+        "total_charged_seconds": 7200,
+        "total_tokens": 5058512,
+        "charged_seconds_per_success": null,
+        "tokens_per_success": null,
+        "timeouts": 1,
+        "failures": 0,
+        "total_fixture_seconds": 0.016681862000041292,
+        "total_setup_seconds": 0.06676126899947121,
+        "total_judge_seconds": 0,
+        "total_review_seconds": 0,
+        "total_contention_signals": 0
+      },
+      "status": "no_ratio"
+    },
+    {
+      "case": "commitlint",
+      "pair": 1,
+      "first": "control",
+      "build": "continuation",
+      "status": "unpaired"
+    }
+  ],
+  "diagnostics": [
+    {
+      "ordinal": 6,
+      "case": "ripgrep",
+      "arm": "atc",
+      "pair": 1,
+      "result": "ok",
+      "seconds": 1553.2374255919985,
+      "fixture_seconds": 0.03899185999944166,
+      "setup_seconds": 0.0354378470001393,
+      "judge_seconds": 106.55455080499996,
+      "review_seconds": 92.55268302399963,
+      "contention_signals": 0,
+      "tokens": 26066391,
+      "cost_microusd": null,
+      "limit": null,
+      "fault": null,
+      "observed_tokens": 26066391,
+      "charged_seconds": 1553.2374255919985,
+      "metered_turns": 6,
+      "roles_with_responses": [
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "lead"
+      ],
+      "input_tokens": 25921826,
+      "output_tokens": 144565,
+      "command_count": 357,
+      "grade": {
+        "clean_build": true,
+        "native_tests": true,
+        "standalone": true,
+        "cross_module_review": true,
+        "scope_preserved": true,
+        "implementation_files": 21,
+        "subsystems": 10,
+        "integration_scenarios": 6,
+        "groups_passed": 8,
+        "held_out_passed": 139,
+        "held_out_total": 139
+      },
+      "coordination": {
+        "checkpoints": 7,
+        "tasks_checked": 1,
+        "workspace_checked": true,
+        "clean": true,
+        "review_required": false,
+        "command_signals": {
+          "git": 0,
+          "atc": 195
+        },
+        "unavailable": null
+      },
+      "cached_input_tokens": 25296630,
+      "reasoning_output_tokens": 41864,
+      "metered_responses": 266,
+      "stages": [
+        {
+          "stage": "planning",
+          "seconds": 280.176404765,
+          "tokens": 1752180,
+          "cached_input_tokens": 1651810,
+          "output_tokens": 12523,
+          "responses": 27,
+          "commands": 44
+        },
+        {
+          "stage": "implementation",
+          "seconds": 969.851414407,
+          "tokens": 17981191,
+          "cached_input_tokens": 17424266,
+          "output_tokens": 119393,
+          "responses": 198,
+          "commands": 259
+        },
+        {
+          "stage": "integration",
+          "seconds": 303.106857164,
+          "tokens": 6333020,
+          "cached_input_tokens": 6220554,
+          "output_tokens": 12649,
+          "responses": 41,
+          "commands": 54
+        }
+      ],
+      "conditions": {
+        "protocol": 3,
+        "public_seed": "565540473",
+        "input_sha256": "20a2232cbec446b89c02a3ceabcc9fe316b3ecb166357a2340434e6cb831062f",
+        "host_sha256": "518401a852350c270fe790f613c09010773bc230f4213f810250a51a637d4c71",
+        "files_sha256": "b9fb4f0ab86b1947d3c20b67286d8cdef4c6c09f2e2fa58fb8503f836645d9aa",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 68
+          },
+          "W1": {
+            "effort": "high",
+            "responses": 33
+          },
+          "W2": {
+            "effort": "high",
+            "responses": 32
+          },
+          "W3": {
+            "effort": "high",
+            "responses": 65
+          },
+          "W4": {
+            "effort": "high",
+            "responses": 68
+          }
+        }
+      },
+      "freeze": "9f570802d0138fd6b4973931834312b6a6ccb6d4b74b61705abb93a77f804730",
+      "atc": "216810326cc2aeb8f8980e46d422c1ae36aea32bdef59fb12d3cc5307677c2b8",
+      "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1"
+    },
+    {
+      "ordinal": 7,
+      "case": "ripgrep",
+      "arm": "control",
+      "pair": 1,
+      "result": "ok",
+      "seconds": 2001.0292046710001,
+      "fixture_seconds": 0.03993172499940556,
+      "setup_seconds": 0.035753570999077056,
+      "judge_seconds": 114.24798225999984,
+      "review_seconds": 98.05520037499991,
+      "contention_signals": 0,
+      "tokens": 24522338,
+      "cost_microusd": null,
+      "limit": null,
+      "fault": null,
+      "observed_tokens": 24522338,
+      "charged_seconds": 2001.0292046710001,
+      "metered_turns": 6,
+      "roles_with_responses": [
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "lead"
+      ],
+      "input_tokens": 24339143,
+      "output_tokens": 183195,
+      "command_count": 390,
+      "grade": {
+        "clean_build": true,
+        "native_tests": true,
+        "standalone": true,
+        "cross_module_review": true,
+        "scope_preserved": true,
+        "implementation_files": 29,
+        "subsystems": 8,
+        "integration_scenarios": 10,
+        "groups_passed": 8,
+        "held_out_passed": 139,
+        "held_out_total": 139
+      },
+      "coordination": {
+        "checkpoints": null,
+        "tasks_checked": null,
+        "workspace_checked": null,
+        "clean": null,
+        "review_required": null,
+        "command_signals": {
+          "git": 198,
+          "atc": 0
+        },
+        "unavailable": null
+      },
+      "cached_input_tokens": 23672871,
+      "reasoning_output_tokens": 61497,
+      "metered_responses": 243,
+      "stages": [
+        {
+          "stage": "planning",
+          "seconds": 327.92026646,
+          "tokens": 1399492,
+          "cached_input_tokens": 1307072,
+          "output_tokens": 15174,
+          "responses": 24,
+          "commands": 48
+        },
+        {
+          "stage": "implementation",
+          "seconds": 1041.306457819,
+          "tokens": 15390700,
+          "cached_input_tokens": 14777908,
+          "output_tokens": 139452,
+          "responses": 172,
+          "commands": 279
+        },
+        {
+          "stage": "integration",
+          "seconds": 631.687426133,
+          "tokens": 7732146,
+          "cached_input_tokens": 7587891,
+          "output_tokens": 28569,
+          "responses": 47,
+          "commands": 63
+        }
+      ],
+      "conditions": {
+        "protocol": 3,
+        "public_seed": "565540473",
+        "input_sha256": "20a2232cbec446b89c02a3ceabcc9fe316b3ecb166357a2340434e6cb831062f",
+        "host_sha256": "518401a852350c270fe790f613c09010773bc230f4213f810250a51a637d4c71",
+        "files_sha256": "b9fb4f0ab86b1947d3c20b67286d8cdef4c6c09f2e2fa58fb8503f836645d9aa",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 71
+          },
+          "W1": {
+            "effort": "high",
+            "responses": 43
+          },
+          "W2": {
+            "effort": "high",
+            "responses": 33
+          },
+          "W3": {
+            "effort": "high",
+            "responses": 51
+          },
+          "W4": {
+            "effort": "high",
+            "responses": 45
+          }
+        }
+      },
+      "freeze": "d2cbba2cb4325c7492f55785fd8cc4a05e2203acb2bf3b2d8bda7a62d37d557a",
+      "atc": "216810326cc2aeb8f8980e46d422c1ae36aea32bdef59fb12d3cc5307677c2b8",
+      "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1"
+    },
+    {
+      "ordinal": 8,
+      "case": "commitlint",
+      "arm": "atc",
+      "pair": 1,
+      "result": "ok",
+      "seconds": 968.2663314149995,
+      "fixture_seconds": 0.12301778399887553,
+      "setup_seconds": 0.05405691499981913,
+      "judge_seconds": 129.03319164099958,
+      "review_seconds": 82.54552869200052,
+      "contention_signals": 0,
+      "tokens": 9021140,
+      "cost_microusd": null,
+      "limit": null,
+      "fault": null,
+      "observed_tokens": 9021140,
+      "charged_seconds": 968.2663314149995,
+      "metered_turns": 6,
+      "roles_with_responses": [
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "lead"
+      ],
+      "input_tokens": 8931883,
+      "output_tokens": 89257,
+      "command_count": 234,
+      "grade": {
+        "clean_build": true,
+        "native_tests": true,
+        "standalone": true,
+        "cross_module_review": true,
+        "scope_preserved": true,
+        "implementation_files": 11,
+        "subsystems": 11,
+        "integration_scenarios": 7,
+        "groups_passed": 8,
+        "held_out_passed": 231,
+        "held_out_total": 231
+      },
+      "coordination": {
+        "checkpoints": 6,
+        "tasks_checked": 1,
+        "workspace_checked": true,
+        "clean": true,
+        "review_required": false,
+        "command_signals": {
+          "git": 0,
+          "atc": 137
+        },
+        "unavailable": null
+      },
+      "cached_input_tokens": 8540529,
+      "reasoning_output_tokens": 28158,
+      "metered_responses": 151,
+      "stages": [
+        {
+          "stage": "planning",
+          "seconds": 231.315952557,
+          "tokens": 773087,
+          "cached_input_tokens": 709219,
+          "output_tokens": 10446,
+          "responses": 18,
+          "commands": 35
+        },
+        {
+          "stage": "implementation",
+          "seconds": 443.170213069,
+          "tokens": 5744783,
+          "cached_input_tokens": 5406997,
+          "output_tokens": 65682,
+          "responses": 110,
+          "commands": 168
+        },
+        {
+          "stage": "integration",
+          "seconds": 293.617821047,
+          "tokens": 2503270,
+          "cached_input_tokens": 2424313,
+          "output_tokens": 13129,
+          "responses": 23,
+          "commands": 31
+        }
+      ],
+      "conditions": {
+        "protocol": 3,
+        "public_seed": "428398618",
+        "input_sha256": "6a0c4183b582026e66dc13d41548e51e071ed1da083896ed9c8f72d2450eaf13",
+        "host_sha256": "45d93ee718656e670491cf45b280318d46d88172ab671f9a1a44d741b6aaeac3",
+        "files_sha256": "b4390c9fbb3bdf98087423c237973ab6f920ce20d664498cda5ec0f7cd9fdff3",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 41
+          },
+          "W1": {
+            "effort": "high",
+            "responses": 25
+          },
+          "W2": {
+            "effort": "high",
+            "responses": 28
+          },
+          "W3": {
+            "effort": "high",
+            "responses": 26
+          },
+          "W4": {
+            "effort": "high",
+            "responses": 31
+          }
+        }
+      },
+      "freeze": "fb53aa7e9646e016c4545db16ea56f8c33d691980bd741e217adf98dc5d5c5fa",
+      "atc": "485c3ea48b24731a8236ae70ad17b6e6eaacd437e8bce1dc745a7f06e619ff2e",
+      "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1"
+    },
+    {
+      "ordinal": 9,
+      "case": "credo",
+      "arm": "control",
+      "pair": 1,
+      "result": "failed",
+      "seconds": 1772.4083904719992,
+      "fixture_seconds": 0.09446798000135459,
+      "setup_seconds": 0.05070160700051929,
+      "judge_seconds": 149.48009167800046,
+      "review_seconds": 126.05413361899991,
+      "contention_signals": 0,
+      "tokens": 17218381,
+      "cost_microusd": null,
+      "limit": null,
+      "fault": null,
+      "observed_tokens": 17218381,
+      "charged_seconds": 1772.4083904719992,
+      "metered_turns": 6,
+      "roles_with_responses": [
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "lead"
+      ],
+      "input_tokens": 17062945,
+      "output_tokens": 155436,
+      "command_count": 256,
+      "grade": {
+        "clean_build": true,
+        "native_tests": true,
+        "standalone": true,
+        "cross_module_review": true,
+        "scope_preserved": true,
+        "implementation_files": 23,
+        "subsystems": 12,
+        "integration_scenarios": 10,
+        "groups_passed": 7,
+        "held_out_passed": 142,
+        "held_out_total": 143
+      },
+      "coordination": {
+        "checkpoints": null,
+        "tasks_checked": null,
+        "workspace_checked": null,
+        "clean": null,
+        "review_required": null,
+        "command_signals": {
+          "git": 129,
+          "atc": 0
+        },
+        "unavailable": null
+      },
+      "cached_input_tokens": 16486906,
+      "reasoning_output_tokens": 46309,
+      "metered_responses": 197,
+      "stages": [
+        {
+          "stage": "planning",
+          "seconds": 480.41562509,
+          "tokens": 2370457,
+          "cached_input_tokens": 2235988,
+          "output_tokens": 22200,
+          "responses": 29,
+          "commands": 47
+        },
+        {
+          "stage": "implementation",
+          "seconds": 763.67689629,
+          "tokens": 10619611,
+          "cached_input_tokens": 10140718,
+          "output_tokens": 109362,
+          "responses": 144,
+          "commands": 172
+        },
+        {
+          "stage": "integration",
+          "seconds": 528.182323233,
+          "tokens": 4228313,
+          "cached_input_tokens": 4110200,
+          "output_tokens": 23874,
+          "responses": 24,
+          "commands": 37
+        }
+      ],
+      "conditions": {
+        "protocol": 3,
+        "public_seed": "1100010762",
+        "input_sha256": "2169268c82c66bda1a9eb6098b7cdcc8f558c678c60c1ad15aa9d7f17d0aa91f",
+        "host_sha256": "45d93ee718656e670491cf45b280318d46d88172ab671f9a1a44d741b6aaeac3",
+        "files_sha256": "b4390c9fbb3bdf98087423c237973ab6f920ce20d664498cda5ec0f7cd9fdff3",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 53
+          },
+          "W1": {
+            "effort": "high",
+            "responses": 40
+          },
+          "W2": {
+            "effort": "high",
+            "responses": 35
+          },
+          "W3": {
+            "effort": "high",
+            "responses": 30
+          },
+          "W4": {
+            "effort": "high",
+            "responses": 39
+          }
+        }
+      },
+      "freeze": "73a58f11a68128376853f1296351c74ee804e6e8a3e7e82a3e93c945e0c5af21",
+      "atc": "485c3ea48b24731a8236ae70ad17b6e6eaacd437e8bce1dc745a7f06e619ff2e",
+      "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1"
+    },
+    {
+      "ordinal": 10,
+      "case": "credo",
+      "arm": "atc",
+      "pair": 1,
+      "result": "failed",
+      "seconds": 1424.7254634830024,
+      "fixture_seconds": 0.10200523599996814,
+      "setup_seconds": 0.054591538002568996,
+      "judge_seconds": 121.22655313099676,
+      "review_seconds": 97.05647196499922,
+      "contention_signals": 0,
+      "tokens": 17748386,
+      "cost_microusd": null,
+      "limit": null,
+      "fault": null,
+      "observed_tokens": 17748386,
+      "charged_seconds": 1424.7254634830024,
+      "metered_turns": 6,
+      "roles_with_responses": [
+        "W1",
+        "W2",
+        "W3",
+        "W4",
+        "lead"
+      ],
+      "input_tokens": 17623911,
+      "output_tokens": 124475,
+      "command_count": 282,
+      "grade": {
+        "clean_build": true,
+        "native_tests": true,
+        "standalone": true,
+        "cross_module_review": true,
+        "scope_preserved": true,
+        "implementation_files": 14,
+        "subsystems": 10,
+        "integration_scenarios": 8,
+        "groups_passed": 7,
+        "held_out_passed": 142,
+        "held_out_total": 143
+      },
+      "coordination": {
+        "checkpoints": 7,
+        "tasks_checked": 1,
+        "workspace_checked": true,
+        "clean": true,
+        "review_required": false,
+        "command_signals": {
+          "git": 0,
+          "atc": 137
+        },
+        "unavailable": null
+      },
+      "cached_input_tokens": 17068458,
+      "reasoning_output_tokens": 36537,
+      "metered_responses": 204,
+      "stages": [
+        {
+          "stage": "planning",
+          "seconds": 389.342328061,
+          "tokens": 2039785,
+          "cached_input_tokens": 1923061,
+          "output_tokens": 17764,
+          "responses": 28,
+          "commands": 47
+        },
+        {
+          "stage": "implementation",
+          "seconds": 541.892187339,
+          "tokens": 9607982,
+          "cached_input_tokens": 9166106,
+          "output_tokens": 85101,
+          "responses": 141,
+          "commands": 190
+        },
+        {
+          "stage": "integration",
+          "seconds": 493.341593002,
+          "tokens": 6100619,
+          "cached_input_tokens": 5979291,
+          "output_tokens": 21610,
+          "responses": 35,
+          "commands": 45
+        }
+      ],
+      "conditions": {
+        "protocol": 3,
+        "public_seed": "1100010762",
+        "input_sha256": "2169268c82c66bda1a9eb6098b7cdcc8f558c678c60c1ad15aa9d7f17d0aa91f",
+        "host_sha256": "45d93ee718656e670491cf45b280318d46d88172ab671f9a1a44d741b6aaeac3",
+        "files_sha256": "b4390c9fbb3bdf98087423c237973ab6f920ce20d664498cda5ec0f7cd9fdff3",
+        "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1",
+        "model": "gpt-6.2-sol",
+        "service_tier": "default",
+        "metered_roles": {
+          "lead": {
+            "effort": "xhigh",
+            "responses": 63
+          },
+          "W1": {
+            "effort": "high",
+            "responses": 28
+          },
+          "W2": {
+            "effort": "high",
+            "responses": 33
+          },
+          "W3": {
+            "effort": "high",
+            "responses": 46
+          },
+          "W4": {
+            "effort": "high",
+            "responses": 34
+          }
+        }
+      },
+      "freeze": "4f10f6b00137c8d7845781e2f94f52969b264c276c9ca13d2dc9e3b5350b7163",
+      "atc": "485c3ea48b24731a8236ae70ad17b6e6eaacd437e8bce1dc745a7f06e619ff2e",
+      "evaluator": "de25c12975a24e40a7ed6b0e782db11a3d29953a69e9a4569e966a936c2c73d1"
+    }
+  ],
+  "diagnostic_pairs": [
+    {
+      "case": "ripgrep",
+      "ordinals": [
+        6,
+        7
+      ],
+      "first": "atc",
+      "scope": "diagnostic_only",
+      "pairs": 1,
+      "accepted": {
+        "control": 1,
+        "atc": 1
+      },
+      "coordination_review_required": false,
+      "control": {
+        "median_seconds": 2001.0292046710001,
+        "total_charged_seconds": 2001.0292046710001,
+        "total_tokens": 24522338,
+        "charged_seconds_per_success": 2001.0292046710001,
+        "tokens_per_success": 24522338.0,
+        "timeouts": 0,
+        "failures": 0,
+        "total_fixture_seconds": 0.03993172499940556,
+        "total_setup_seconds": 0.035753570999077056,
+        "total_judge_seconds": 114.24798225999984,
+        "total_review_seconds": 98.05520037499991,
+        "total_contention_signals": 0
+      },
+      "atc": {
+        "median_seconds": 1553.2374255919985,
+        "total_charged_seconds": 1553.2374255919985,
+        "total_tokens": 26066391,
+        "charged_seconds_per_success": 1553.2374255919985,
+        "tokens_per_success": 26066391.0,
+        "timeouts": 0,
+        "failures": 0,
+        "total_fixture_seconds": 0.03899185999944166,
+        "total_setup_seconds": 0.0354378470001393,
+        "total_judge_seconds": 106.55455080499996,
+        "total_review_seconds": 92.55268302399963,
+        "total_contention_signals": 0
+      },
+      "time_ratio": 0.7762192685475445,
+      "token_ratio": 1.0629651626203016,
+      "status": "descriptive"
+    },
+    {
+      "case": "credo",
+      "ordinals": [
+        9,
+        10
+      ],
+      "first": "control",
+      "scope": "diagnostic_only",
+      "pairs": 1,
+      "accepted": {
+        "control": 0,
+        "atc": 0
+      },
+      "coordination_review_required": false,
+      "control": {
+        "median_seconds": 1772.4083904719992,
+        "total_charged_seconds": 1772.4083904719992,
+        "total_tokens": 17218381,
+        "charged_seconds_per_success": null,
+        "tokens_per_success": null,
+        "timeouts": 0,
+        "failures": 1,
+        "total_fixture_seconds": 0.09446798000135459,
+        "total_setup_seconds": 0.05070160700051929,
+        "total_judge_seconds": 149.48009167800046,
+        "total_review_seconds": 126.05413361899991,
+        "total_contention_signals": 0
+      },
+      "atc": {
+        "median_seconds": 1424.7254634830024,
+        "total_charged_seconds": 1424.7254634830024,
+        "total_tokens": 17748386,
+        "charged_seconds_per_success": null,
+        "tokens_per_success": null,
+        "timeouts": 0,
+        "failures": 1,
+        "total_fixture_seconds": 0.10200523599996814,
+        "total_setup_seconds": 0.054591538002568996,
+        "total_judge_seconds": 121.22655313099676,
+        "total_review_seconds": 97.05647196499922,
+        "total_contention_signals": 0
+      },
+      "status": "no_ratio"
+    }
+  ],
+  "cumulative_launches": 10,
+  "remaining": 0
+}

@@ -1,0 +1,365 @@
+package atc
+
+import (
+	"maps"
+	"slices"
+
+	"github.com/benmyles/atc/internal/gitstore"
+)
+
+func (s *State) historyPins() []string {
+	ids := append(s.tips(), s.Project.Base, s.Integration)
+	for _, t := range s.Tasks {
+		if !t.Landed {
+			ids = append(ids, t.ParentTip)
+		}
+	}
+	return ids
+}
+
+func (a *App) verifyHistory(s *State, prepared ...string) error {
+	if err := a.verifyCheckpointRows(s, false); err != nil {
+		return err
+	}
+	ids := append(s.historyPins(), prepared...)
+	broken, err := a.repo.AuditPins(ids)
+	if err != nil {
+		return err
+	}
+	if len(broken) > 0 {
+		return missing("retained revision %s is unavailable; inspect atc recover", broken[0])
+	}
+	return nil
+}
+
+func (s *State) draftVersion() string {
+	if len(s.DraftOrigins) == 0 {
+		return digest(s.Drafts)
+	}
+	return digest([]any{s.Drafts, s.DraftOrigins})
+}
+
+type draftOrigin struct {
+	OID        string `json:"oid"`
+	Task       int    `json:"task"`
+	Session    string `json:"session"`
+	Generation int64  `json:"generation"`
+}
+
+func (d draftOrigin) ownedBy(c *Claim) bool {
+	return c != nil && d.Task == c.Task && d.Session == c.Session && d.Generation == c.Generation
+}
+
+// A matching observation is evidence of a source, not a transfer of
+// ownership. Only reclaiming that task's still-present draft can bind
+// its bytes to a replacement lease.
+func (s *State) rememberDraft(c *Claim, entry gitstore.Entry, reclaim bool) bool {
+	if c.Resource || entry.OID == "" || entry.OID == c.Baseline.OID || entry.Mode == "120000" {
+		return false
+	}
+	origin := draftOrigin{entry.OID, c.Task, c.Session, c.Generation}
+	for i, old := range s.DraftOrigins[c.Path] {
+		if old.OID != origin.OID {
+			continue
+		}
+		if reclaim && old.Task == origin.Task && old != origin {
+			s.DraftOrigins[c.Path][i] = origin
+			return true
+		}
+		return false
+	}
+	if s.DraftOrigins == nil {
+		s.DraftOrigins = make(map[string][]draftOrigin)
+	}
+	s.DraftOrigins[c.Path] = append(s.DraftOrigins[c.Path], origin)
+	return true
+}
+
+func (s *State) retireClaimOrigins(c *Claim) {
+	origins := slices.DeleteFunc(s.DraftOrigins[c.Path], func(old draftOrigin) bool { return old.ownedBy(c) })
+	if len(origins) == 0 {
+		delete(s.DraftOrigins, c.Path)
+	} else {
+		s.DraftOrigins[c.Path] = origins
+	}
+}
+
+// A newly created draft may have been moved away before its first
+// checkpoint. The source is now absent both in the baseline and on disk.
+// It still needs the same ownership and live checks as a changed file.
+func (p *proposal) reviewedPaths() []string {
+	if len(p.MoveSources) == 0 {
+		return p.Paths
+	}
+	return slices.Sorted(maps.Keys(p.Leases))
+}
+
+func (p *proposal) reviewedEntry(path string) gitstore.Captured {
+	if _, ok := p.MoveSources[path]; ok {
+		return p.Before[path]
+	}
+	return p.Proposed[path]
+}
+
+// Compare only provenance used by the prepared selection. A concurrent
+// observation of unrelated work must not disqualify an independent edit.
+// This runs on already loaded metadata, with no filesystem or Git calls.
+func (p *proposal) moveVersion(s *State) string {
+	if len(s.DraftOrigins) == 0 && len(s.Drafts) == 0 {
+		return ""
+	}
+	incoming := map[string]bool{}
+	outgoing := map[string]bool{}
+	adds, deletes := false, false
+	for path, f := range p.Proposed {
+		before := p.Before[path].OID
+		if before == f.OID {
+			continue
+		}
+		if before == "" {
+			adds = true
+		} else {
+			outgoing[before] = true
+		}
+		if f.OID == "" {
+			deletes = true
+		} else {
+			incoming[f.OID] = true
+		}
+	}
+	relevant := map[string][]draftOrigin{}
+	for path, origins := range s.DraftOrigins {
+		_, selected := p.Leases[path]
+		for _, v := range origins {
+			if selected || incoming[v.OID] {
+				relevant[path] = append(relevant[path], v)
+			}
+			if selected {
+				outgoing[v.OID] = true
+			}
+		}
+	}
+	drafts := map[string]*Draft{}
+	for path, d := range s.Drafts {
+		if incoming[d.Observed.OID] || incoming[d.Baseline.OID] || outgoing[d.Observed.OID] ||
+			(adds || deletes) && d.Task == p.Task {
+			drafts[path] = d
+		}
+	}
+	type copyLease struct {
+		Origin draftOrigin
+		Proof  *copyObservation
+	}
+	copies := map[string]copyLease{}
+	for path, c := range s.Claims {
+		if c.Session != p.Session {
+			continue
+		}
+		if e := c.ReviewedDraft; e != nil && outgoing[e.OID] {
+			copies[path] = copyLease{draftOrigin{e.OID, c.Task, c.Session, c.Generation}, c.Copy}
+		} else if c.Copy != nil && outgoing[c.Copy.OID] {
+			copies[path] = copyLease{draftOrigin{c.Copy.OID, c.Task, c.Session, c.Generation}, c.Copy}
+		}
+	}
+	if len(relevant) == 0 && len(drafts) == 0 && len(copies) == 0 {
+		return ""
+	}
+	return digest([]any{relevant, drafts, copies})
+}
+
+func (p *proposal) bindMoveSources(s *State, unchanged map[string]gitstore.Captured, explicit bool) error {
+	incoming := make(map[string]bool, len(p.Proposed))
+	reviewed := map[string]draftOrigin{}
+	for path, f := range p.Proposed {
+		if f.OID != "" && p.Before[path].OID != f.OID {
+			incoming[f.OID] = true
+		}
+		m := s.activeMove(s.Claims[path])
+		if m == nil {
+			continue
+		}
+		if m.To == path {
+			reviewed[m.From] = m.Origin
+		}
+		if explicit {
+			other := m.From
+			if path == m.From {
+				other = m.To
+			}
+			_, changed := p.Proposed[other]
+			_, same := unchanged[other]
+			if !changed && !same {
+				return conflict("moved draft needs both paths. Include %q and %q in the checkpoint or review all active claims with checkpoint --preview", m.From, m.To)
+			}
+		}
+	}
+	for _, path := range slices.Sorted(maps.Keys(unchanged)) {
+		c := s.Claims[path]
+		var sources []draftOrigin
+		for _, origin := range s.DraftOrigins[path] {
+			if origin.ownedBy(c) && (incoming[origin.OID] || reviewed[path] == origin) {
+				sources = append(sources, origin)
+			}
+		}
+		if len(sources) == 0 {
+			if explicit {
+				return conflict("%q is unchanged. Select changed files and any claimed source of a moved draft", path)
+			}
+			continue
+		}
+		if p.MoveSources == nil {
+			p.MoveSources = map[string][]draftOrigin{}
+		}
+		p.MoveSources[path] = sources
+		p.Before[path] = unchanged[path]
+		p.Leases[path] = c.Generation
+	}
+	return nil
+}
+
+// Git cannot tell a rename from a delete/add pair. Look beyond this
+// worker's claims for a missing counterpart. An independently owned edit
+// can proceed unless the two entries could be the same moved content.
+// Original untracked human files need an explicit starting fingerprint:
+// their disappearance does not show up in ordinary Git status.
+func (a *App) unselectedMoves(s *State, p *proposal) error {
+	incoming := map[string]bool{}
+	outgoing := map[string]bool{}
+	var adds, deletes bool
+	for path, f := range p.Proposed {
+		before := p.Before[path].OID
+		if before != f.OID {
+			if before == "" {
+				adds = true
+			} else {
+				outgoing[before] = true
+			}
+			if f.OID == "" {
+				deletes = true
+			} else {
+				incoming[f.OID] = true
+			}
+		}
+		for _, old := range s.DraftOrigins[path] {
+			if old.OID != f.OID {
+				outgoing[old.OID] = true
+			}
+		}
+	}
+	if len(incoming) == 0 && len(outgoing) == 0 {
+		return nil
+	}
+	// A reclaimed addition can disappear and be absent from both Git and
+	// liveChanges. Check its original location only for matching blobs.
+	for path, origins := range s.DraftOrigins {
+		for _, origin := range origins {
+			if !incoming[origin.OID] {
+				continue
+			}
+			if gen, selected := p.Leases[path]; selected {
+				if origin.Task == p.Task && origin.Generation == gen && origin.Session == p.Session {
+					continue
+				}
+			} else {
+				current, e := a.repo.LiveEntry(path)
+				if e == nil && current.OID == origin.OID && current.Mode != "120000" {
+					continue
+				}
+			}
+			return conflict("possible rename of a draft from task %d at %q. Select both paths under the original claims or arrange a reviewed handoff. For unrelated identical files, preserve both edits separately, return the matching paths to their baselines and release claims. Review retire_draft_origins in atc reconcile --preview before reclaiming", origin.Task, path)
+		}
+	}
+	changes, err := a.liveChanges(s)
+	if err != nil {
+		return err
+	}
+	for _, d := range changes {
+		if _, selected := p.Leases[d.Path]; selected {
+			continue
+		}
+		initial, preexisting := s.Project.Original[d.Path]
+		if preexisting && d.Error == "" && initial == d.Current {
+			continue
+		}
+		old := d.Expected
+		if preexisting {
+			old = initial
+		}
+		draft := s.Drafts[d.Path]
+		if d.Error != "" && (adds || deletes || incoming[old.OID] ||
+			draft != nil && incoming[draft.Observed.OID]) {
+			return conflict("ambiguous path change at %q. Inspect before checkpoint", d.Path)
+		}
+		uncertain := d.Task == 0 || d.Task == p.Task
+		match := matchingMove(old, d.Current, incoming, outgoing)
+		if match && !incoming[old.OID] && s.reviewedCopy(p, d) {
+			match = false
+		}
+		if match ||
+			uncertain && ambiguousMove(old, d.Current, adds, deletes) {
+			return conflict("possible unselected rename involving %q. Preserve unrelated edits and review both ends of the move", d.Path)
+		}
+		// An unfinished draft can contain bytes absent from the integration.
+		if draft != nil && draft.Observed != old &&
+			matchingMove(draft.Observed, d.Current, incoming, outgoing) {
+			return conflict("possible rename of an unselected draft at %q. Coordinate with task %d", d.Path, draft.Task)
+		}
+	}
+	return nil
+}
+
+// Both copies must be witnessed together at joint claim or explicit
+// release. Later reads or an independently acquired lease cannot prove it.
+func (s *State) reviewedCopy(p *proposal, d LiveChange) bool {
+	c := s.Claims[d.Path]
+	if c == nil || c.Task != p.Task || c.Session != p.Session || c.ReviewedDraft == nil || *c.ReviewedDraft != d.Current || d.Error != "" {
+		return false
+	}
+	oid := d.Current.OID
+	witnessed := false
+	for path, f := range p.Proposed {
+		if f.OID == oid {
+			continue
+		}
+		if p.Before[path].OID == oid {
+			return false
+		}
+		for _, origin := range s.DraftOrigins[path] {
+			if origin.OID != oid {
+				continue
+			}
+			target := s.Claims[path]
+			m := s.activeMove(target)
+			if m == nil || m.To != path || !origin.ownedBy(target) || target.Generation != c.Generation || p.Leases[m.From] != c.Generation {
+				return false
+			}
+			together := target.ReviewedDraft != nil && target.ReviewedDraft.OID == oid
+			atRelease := target.Copy != nil && c.Copy != nil && *c.Copy == *target.Copy && c.Copy.OID == oid && m.Origin.OID == oid
+			if !together && !atRelease {
+				return false
+			}
+			witnessed = true
+		}
+	}
+	return witnessed
+}
+
+// Either end of a move can look like an ordinary modification. The
+// destination might already exist, or a new file might replace the source.
+func matchingMove(old, current gitstore.Entry, incoming, outgoing map[string]bool) bool {
+	if old.OID == current.OID {
+		return false
+	}
+	return old.Mode != "120000" && incoming[old.OID] ||
+		current.Mode != "120000" && outgoing[current.OID]
+}
+
+func ambiguousMove(old, now gitstore.Entry, adds, deletes bool) bool {
+	// An unselected symlink cannot be the other half of a regular-file
+	// rename. Neither its contents nor its referent are admissible here.
+	if old.Mode == "120000" || now.Mode == "120000" {
+		return false
+	}
+	return old.OID == "" && now.OID != "" && deletes ||
+		old.OID != "" && now.OID == "" && adds
+}

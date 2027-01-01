@@ -1,0 +1,11 @@
+{
+  "name": "order-lines",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "check": "node node_modules/typescript/bin/tsc --noEmit",
+    "build": "node node_modules/typescript/bin/tsc --incremental --tsBuildInfoFile dist/state.tsbuildinfo",
+    "test": "npm run build && node --test test/*.test.js"
+  },
+  "devDependencies": { "typescript": "file:typescript-5.9.3.tgz" }
+}

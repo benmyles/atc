@@ -1,0 +1,132 @@
+package atc
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"unicode/utf8"
+
+	"github.com/benmyles/atc/internal/runner"
+)
+
+func (a *App) jobLog(job int64, attempt int) string {
+	return filepath.Join(a.dir, "logs", fmt.Sprintf("%d-%d.log", job, attempt))
+}
+
+// Plain output streams the requested range. JSON materializes one page,
+// which can stop in the middle of a UTF-8 sequence. Preserve the exact
+// bytes in that case too.
+func (a *App) logs(id int64, o options) (M, error) {
+	var offset int64
+	var err error
+	if o.has("offset") {
+		offset, err = strconv.ParseInt(o.get("offset"), 10, 64)
+		if err != nil || offset < 0 {
+			return nil, bad("use a nonnegative byte offset")
+		}
+	}
+	limit := int64(runner.MaxLogBytes)
+	if a.json {
+		limit = 64 << 20
+	}
+	if o.has("limit") {
+		n, err := strconv.ParseInt(o.get("limit"), 10, 64)
+		if err != nil || n < 1 || n > limit {
+			return nil, bad("log limit must be between 1 and %d bytes", limit)
+		}
+		limit = n
+	}
+	var path, recorded sql.NullString
+	var status string
+	var job int64
+	var attempt int
+	var truncated, withdrawn bool
+	// A valid job path alone cannot establish which request it belongs
+	// to. Read the receipt and attempt from the same read-only snapshot.
+	err = a.tx(func(tx *sql.Tx) error {
+		r, e := scanRequest(tx.QueryRow(requestRecords+" WHERE r.id=?", id))
+		if e != nil {
+			return e
+		}
+		job, withdrawn = r.Job, r.Status == "canceled"
+		return tx.QueryRow(`SELECT attempts,log,status,json_extract(result,'$.result.log'),
+			coalesce(json_extract(result,'$.result.truncated'),0) FROM jobs WHERE id=?`, job).Scan(&attempt, &path, &status, &recorded, &truncated)
+	})
+	if err == sql.ErrNoRows {
+		return nil, bad("unknown request %d", id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	canceledLog := func() error {
+		return missing("request %d was canceled. No log is available for job %d. Inspect atc receipt %d", id, job, id)
+	}
+	if withdrawn && (status == "queued" || !path.Valid || status == "finished" && recorded.String == "") {
+		return nil, canceledLog()
+	}
+	if status == "queued" {
+		return nil, missing("request %d is queued. Use atc wait %d to follow the check", id, id)
+	}
+	if !path.Valid || status == "finished" && recorded.String == "" {
+		return nil, missing("no log recorded for request %d. Inspect atc receipt %d", id, id)
+	}
+	if attempt <= 0 || path.String != a.jobLog(job, attempt) || recorded.Valid && recorded.String != path.String {
+		return nil, inconsistent(fmt.Sprintf("log record disagrees with verification job %d attempt %d", job, attempt))
+	}
+	if err = private(path.String, false); err != nil {
+		if withdrawn && errors.Is(err, os.ErrNotExist) {
+			return nil, canceledLog()
+		}
+		return nil, missing("log unavailable: %v", err)
+	}
+	f, err := os.Open(path.String)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := info.Size()
+	if size > runner.MaxLogBytes {
+		return nil, missing("log exceeds the maximum allowed retained size. Inspect the private log file")
+	}
+	if offset > size {
+		return nil, bad("log offset exceeds the %d retained bytes", size)
+	}
+	n := min(size-offset, limit)
+	page := io.NewSectionReader(f, offset, n)
+	m := M{"request": id, "job": job, "canceled": withdrawn, "retained_bytes": size, "offset": offset, "bytes": n, "truncated": truncated}
+	var notice string
+	if withdrawn {
+		notice = fmt.Sprintf("Request %d was canceled. Showing the execution log for job %d.\n", id, job)
+	}
+	if truncated {
+		notice += "Log truncated during capture at runner.log_bytes.\n"
+	}
+	if offset+n < size {
+		m["next_offset"] = offset + n
+		notice += fmt.Sprintf("More output available. Continue with atc logs %d --offset %d\n", id, offset+n)
+	}
+	if !a.json {
+		if _, err = io.CopyN(os.Stdout, page, n); err != nil {
+			return nil, err
+		}
+		return M{"_text": "", "_notice": notice}, nil
+	}
+	data := make([]byte, n)
+	if _, err = io.ReadFull(page, data); err != nil {
+		return nil, err
+	}
+	if utf8.Valid(data) {
+		m["log"] = string(data)
+	} else {
+		m["log_base64"] = data
+	}
+	return m, nil
+}

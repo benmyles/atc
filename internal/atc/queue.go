@@ -1,0 +1,809 @@
+package atc
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/benmyles/atc/internal/runner"
+	"golang.org/x/sys/unix"
+)
+
+type Request struct {
+	recipe     string
+	ID         int64    `json:"id"`
+	Job        int64    `json:"job"`
+	Worker     string   `json:"worker"`
+	Status     string   `json:"status"`
+	Commit     string   `json:"commit"`
+	Selector   string   `json:"selector"`
+	Task       int      `json:"task,omitempty"`
+	Receipt    *Receipt `json:"receipt,omitempty"`
+	Applicable bool     `json:"applicable"`
+	Outdated   string   `json:"outdated,omitempty"`
+}
+type execution struct {
+	ID       int64
+	Input    Input
+	raw, key string
+	Start    int64
+	Attempt  int
+	Log      string
+}
+
+func (a *App) checkCommand(o options) (M, error) {
+	switch o.cmd {
+	case "run":
+		if err := o.count(0, 0); err != nil {
+			return nil, err
+		}
+		// Opening the workspace already checked the caller's session.
+		// A manual runner now owns the same durable requests as a
+		// background runner. A later worker stop must not discard a
+		// finished command or strand another submitter's receipt.
+		coordinator := *a
+		coordinator.session = ""
+		n, err := coordinator.drain()
+		return M{"executions": n}, err
+	case "check":
+		requests, pending, err := a.enqueue(o)
+		if err != nil {
+			return M{"untested": pending}, err
+		}
+		// Submission has already committed. Include request IDs even when
+		// process creation fails. 'atc run' can always drain durable work.
+		if err = a.wake(requests[0].recipe); err != nil {
+			return M{"requests": requests}, missing("requests retained; run atc run: %v", err)
+		}
+		if o.has("wait") || o.has("final") {
+			for i, r := range requests {
+				rr, e := a.wait(r.ID)
+				if rr.ID != 0 {
+					requests[i] = rr
+				}
+				if e != nil && err == nil {
+					err = e
+				}
+			}
+		}
+		if err == nil && len(pending) > 0 {
+			err = missing("some tasks are untested: %s", strings.Join(pending, ", "))
+		}
+		return requestsReply(requests, pending), err
+	case "jobs":
+		if err := o.count(0, 0); err != nil {
+			return nil, err
+		}
+		n, err := limit(o)
+		if err != nil {
+			return nil, err
+		}
+		after := jobsByStatus
+		if o.has("after") {
+			after, err = strconv.ParseInt(o.get("after"), 10, 64)
+			if err != nil || after < 0 {
+				return nil, bad("--after needs a non-negative job ID. Use --after 0 to start at the first job")
+			}
+		}
+		jobs, err := jobsView(a.db, n+1, a.worker, after)
+		if err != nil {
+			return nil, err
+		}
+		more := len(jobs) > n
+		if more {
+			jobs = jobs[:n]
+		}
+		m := M{"jobs": jobs, "more": more}
+		if after != jobsByStatus {
+			m["after"] = after
+			if len(jobs) > 0 {
+				m["after"] = jobs[len(jobs)-1]["id"]
+			}
+		} else if more {
+			m["guidance"] = fmt.Sprintf("More jobs exist. List all jobs in order with atc --as %s jobs --after 0 --limit %d", a.worker, n)
+		}
+		return m, nil
+	}
+	n, err := o.one()
+	if err != nil {
+		return nil, err
+	}
+	id := int64(n)
+	switch o.cmd {
+	case "cancel":
+		return a.cancel(id)
+	case "wait":
+		r, err := a.wait(id)
+		if r.ID == 0 {
+			return nil, err
+		}
+		return requestsReply([]Request{r}, nil), err
+	case "logs":
+		return a.logs(id, o)
+	case "receipt":
+		r, err := a.request(id)
+		if err != nil {
+			return nil, err
+		}
+		if r.Receipt == nil {
+			return M{"request": r}, missing("request %d is %s", id, r.Status)
+		}
+		return M{"receipt": r.Receipt, "applicable": r.Applicable, "outdated": r.Outdated}, nil
+	}
+	return nil, bad("unknown queue command")
+}
+
+func requestsReply(requests []Request, untested []string) M {
+	var b strings.Builder
+	for _, r := range requests {
+		name := r.Selector
+		if r.Task != 0 {
+			name = fmt.Sprintf("%s %d", name, r.Task)
+		}
+		fmt.Fprintf(&b, "#%d  job %d  %-15s %s  ", r.ID, r.Job, name, short(r.Commit))
+		if rec := r.Receipt; rec != nil {
+			fmt.Fprintf(&b, "%s", strings.ToUpper(rec.Result.Outcome))
+			if rec.Result.TimeoutPhase != "" {
+				fmt.Fprintf(&b, " during %s", rec.Result.TimeoutPhase)
+			}
+			if !rec.Result.Valid {
+				fmt.Fprintf(&b, "  unverified (%s)", display(rec.Result.Validation))
+			}
+			if rec.Stale != "" {
+				fmt.Fprintf(&b, "  STALE (%s)", display(rec.Stale))
+			}
+			if r.Outdated != "" {
+				fmt.Fprintf(&b, "  historical (%s)", display(r.Outdated))
+			}
+			if rec.Result.Diagnostic != "" {
+				fmt.Fprintf(&b, "  %s", display(rec.Result.Diagnostic))
+			}
+			if rec.Result.Log != "" {
+				fmt.Fprintf(&b, "  atc logs %d", r.ID)
+				if rec.Result.Truncated {
+					b.WriteString(" (log truncated during capture)")
+				}
+			}
+		} else {
+			b.WriteString(r.Status)
+		}
+		b.WriteByte('\n')
+	}
+	for _, msg := range untested {
+		fmt.Fprintln(&b, msg)
+	}
+	return M{"requests": requests, "untested": untested, "_text": b.String()}
+}
+
+// A task job runs on its own pinned revision and ancestry. Advancing a
+// disjoint task changes the integration generation, but none of this
+// job's inputs or freshness rules. Keep the generation in the recorded
+// execution and exclude it only from the normal task matching key.
+func (in Input) executionKey() string {
+	if in.Selector == "task" && !in.Final {
+		in.Generation = 0
+	}
+	return digest(in)
+}
+
+func (a *App) enqueue(o options) ([]Request, []string, error) {
+	lock, err := a.historyLock()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer lock.close()
+	s, err := a.load()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = s.blocked(); err != nil {
+		return nil, nil, err
+	}
+	if err = a.checkBase(s); err != nil {
+		return nil, nil, err
+	}
+	inputs, pending, err := a.selectInputs(o, s)
+	if err != nil {
+		return nil, pending, err
+	}
+	var requests []Request
+	err = a.tx(func(tx *sql.Tx) error {
+		current, err := a.read(tx)
+		if err != nil {
+			return err
+		}
+		if current.Generation != s.Generation || current.Project.Trusted != s.Project.Trusted || current.Pending != "" {
+			return conflict("inputs changed during job admission")
+		}
+		if o.has("final") && current.Epoch != s.Epoch {
+			return failure(stale, "coordination changed during final admission")
+		}
+		for _, in := range inputs {
+			var id int64
+			key := in.executionKey()
+			status := "queued"
+			when := now()
+			// A final always runs fresh. Normal requests may join the
+			// same immutable execution, without sharing a request ID.
+			err = sql.ErrNoRows
+			if !in.Final {
+				var raw string
+				var live bool
+				err = tx.QueryRow("SELECT id,status,input,"+activeJob+" FROM jobs WHERE key=? AND status IN ('queued','running') ORDER BY id LIMIT 1", key).Scan(&id, &status, &raw, &live)
+				if err == nil {
+					old, e := activeInput(id, raw, key, live)
+					if e != nil {
+						return e
+					}
+					if old.executionKey() != key {
+						return inconsistent(fmt.Sprintf("job %d differs from the requested execution", id))
+					}
+				}
+			}
+			if err == sql.ErrNoRows {
+				priority := 2
+				if in.Final {
+					priority = 0
+				} else if in.Task != 0 {
+					for _, t := range s.Tasks {
+						if t.Parent == in.Task {
+							priority = 1
+							break
+						}
+					}
+				}
+				res, e := tx.Exec("INSERT INTO jobs(key,input,status,submitted,priority) VALUES(?,?,'queued',?,?)", key, encode(in), when, priority)
+				if e != nil {
+					return e
+				}
+				if id, e = res.LastInsertId(); e != nil {
+					return e
+				}
+			} else if err != nil {
+				return err
+			}
+			res, e := tx.Exec("INSERT INTO requests(job,worker,submitted) VALUES(?,?,?)", id, a.worker, when)
+			if e != nil {
+				return e
+			}
+			rid, e := res.LastInsertId()
+			if e != nil {
+				return e
+			}
+			requests = append(requests, Request{ID: rid, Job: id, Worker: a.worker, Status: status, Commit: in.Commit, Selector: in.Selector, Task: in.Task, recipe: in.Recipe.Digest})
+			if e = a.record(tx, "check", in.Task, fmt.Sprintf("request %d job %d %s %s", rid, id, in.Recipe.Profile, in.Commit)); e != nil {
+				return e
+			}
+		}
+		return nil
+	})
+	return requests, pending, err
+}
+
+// Each admission wakes a short-lived worker. A blocking process lock closes
+// the last-dequeue / next-admission race, including after a runner crash.
+// There is no daemon holding credentials, a checkout or a transaction open.
+func (a *App) wake(recipes ...string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, "run")
+	cmd.Dir = a.repo.Root
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Env = append(os.Environ(), "ATC_STATE_DIR="+filepath.Dir(a.dir), "ATC_AGENT=runner", "ATC_SESSION=", "ATC_RUN_RECIPE="+first(recipes...))
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
+func (a *App) wait(id int64) (Request, error) {
+	watch := watchReceipts(a.dir)
+	defer watch.close()
+	last := time.Now()
+	tries := 0
+	for {
+		r, err := a.request(id)
+		if err != nil {
+			return Request{}, err
+		}
+		if r.Receipt != nil {
+			// An explicit cancellation is terminal even if later edits
+			// also make the input obsolete. Keep drift in the receipt view.
+			if r.Receipt.Input.Final && !r.Applicable && r.Receipt.Result.Outcome != "canceled" {
+				return r, failure(stale, "final no longer applies: %s", r.Outdated)
+			}
+			return r, r.Receipt.err()
+		}
+		if time.Since(last) > time.Second {
+			// No writer holding the queue lock means the previous process
+			// exited or had not yet started. Only wake an idle queue.
+			l, e := acquire(filepath.Join(a.dir, "queue.lock"), false)
+			if e == nil {
+				l.close()
+				if r.Status == "queued" {
+					var raw string
+					e = a.db.QueryRow(`SELECT j.input FROM jobs j JOIN requests r ON j.id=r.job
+						WHERE r.id=? AND r.receipt IS NULL AND j.status='queued'`, id).Scan(&raw)
+					if e == sql.ErrNoRows {
+						continue
+					}
+					if e != nil {
+						return r, e
+					}
+					var in Input
+					if e = json.Unmarshal([]byte(raw), &in); e != nil {
+						return r, e
+					}
+					if e = in.Recipe.Validate(); e != nil {
+						return r, requiresEnvironment(r.Job, e)
+					}
+				}
+				if tries >= 2 {
+					return r, missing("runner stopped with request %d pending; inspect atc run and atc recover", id)
+				}
+				if e = a.wake(); e != nil {
+					return r, e
+				}
+				tries++
+			} else if !errors.Is(e, unix.EWOULDBLOCK) {
+				return r, e
+			}
+			last = time.Now()
+		}
+		fault("wait-pending")
+		watch.pause()
+	}
+}
+func (a *App) request(id int64) (Request, error) {
+	r, err := scanRequest(a.db.QueryRow(requestRecords+" WHERE r.id=?", id))
+	if err == sql.ErrNoRows {
+		return r, bad("unknown request %d", id)
+	}
+	if err != nil {
+		return r, err
+	}
+	if r.Receipt != nil {
+		s, e := a.load()
+		if e != nil {
+			return r, e
+		}
+		r.Outdated = a.applicable(s, *r.Receipt)
+		r.Applicable = r.Outdated == ""
+	}
+	return r, nil
+}
+func (a *App) cancel(id int64) (M, error) {
+	err := a.tx(func(tx *sql.Tx) error {
+		if a.session != "" {
+			if _, err := a.read(tx); err != nil {
+				return err
+			}
+		}
+		var raw, worker string
+		var submitted, job int64
+		var completed sql.NullString
+		err := tx.QueryRow(`SELECT j.input,j.id,r.worker,r.submitted,r.receipt FROM requests r JOIN jobs j ON j.id=r.job WHERE r.id=?`, id).Scan(&raw, &job, &worker, &submitted, &completed)
+		if err == sql.ErrNoRows {
+			return bad("unknown request %d", id)
+		}
+		if err != nil {
+			return err
+		}
+		if completed.Valid {
+			return conflict("request %d already finished", id)
+		}
+		if a.worker != worker && a.worker != "lead" {
+			return conflict("only the requester or lead can cancel a check")
+		}
+		r := Receipt{Request: id, Worker: worker, Job: job, Submitted: submitted, Finished: now(), Result: runner.Result{Outcome: "canceled", ExitCode: -1, Validation: "request canceled"}}
+		if err = json.Unmarshal([]byte(raw), &r.Input); err != nil {
+			return err
+		}
+		if _, err = tx.Exec("UPDATE requests SET canceled=?,receipt=? WHERE id=?", r.Finished, encode(r), id); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(`UPDATE jobs SET status=CASE WHEN status='queued' THEN 'canceled' ELSE 'canceling' END,
+            finished=CASE WHEN status='queued' THEN ? ELSE finished END
+            WHERE id=? AND NOT EXISTS (SELECT 1 FROM requests WHERE job=? AND canceled IS NULL)`, r.Finished, job, job); err != nil {
+			return err
+		}
+		return a.record(tx, "cancel", r.Input.Task, fmt.Sprintf("request %d", id))
+	})
+	if err != nil {
+		return nil, err
+	}
+	return M{"canceled": id}, nil
+}
+func (a *App) drain() (int, error) {
+	lock, err := acquire(filepath.Join(a.dir, "queue.lock"), true)
+	if err != nil {
+		return 0, err
+	}
+	defer lock.close()
+	// A child subreaper can retain the writer lock after coordinator death.
+	// Leave new jobs queued until the old process group has stopped.
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		guard, e := acquire(filepath.Join(a.dir, "verification.lock"), false)
+		if e == nil {
+			guard.close()
+			break
+		}
+		if !errors.Is(e, unix.EWOULDBLOCK) {
+			return 0, e
+		}
+		if time.Now().After(deadline) {
+			return 0, missing("waiting for verification writers to exit; jobs remain queued")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err = a.resumeQueue(); err != nil {
+		return 0, err
+	}
+	n := 0
+	for {
+		j, err := a.dequeue()
+		if err != nil {
+			return n, err
+		}
+		if j.ID == 0 {
+			return n, nil
+		}
+		fault("runner-dequeued")
+		// Mark potential execution before entering the supervisor. If a
+		// command could have run, recovery never reissues it automatically.
+		res, err := a.db.Exec("UPDATE jobs SET result=? WHERE id=? AND status='running' AND input=? AND key=? AND result IS NULL AND "+hasRecipient, encode(M{"phase": "executing"}), j.ID, j.raw, j.key)
+		if err != nil {
+			return n, err
+		}
+		if affected, e := res.RowsAffected(); e != nil {
+			return n, e
+		} else if affected == 0 {
+			stopped, e := a.db.Exec("UPDATE jobs SET status='canceled',finished=? WHERE id=? AND status='canceling'", now(), j.ID)
+			if e != nil {
+				return n, e
+			}
+			if count, e := stopped.RowsAffected(); e != nil {
+				return n, e
+			} else if count != 1 {
+				return n, inconsistent(fmt.Sprintf("job %d changed before dispatch", j.ID))
+			}
+			continue
+		}
+		rec := a.execute(j)
+		fault("runner-ambiguous")
+		if err = a.complete(rec); err != nil {
+			return n, err
+		}
+		fault("runner-finished")
+		n++
+	}
+}
+func (a *App) resumeQueue() error {
+	// The exclusive process lock proves no coordinator is still executing.
+	// A survivor in a slot is handled separately by runner's writer lock.
+	for {
+		var j execution
+		var status string
+		var dispatched, live bool
+		err := a.db.QueryRow(`SELECT id,input,coalesce(started,0),attempts,coalesce(log,''),result IS NOT NULL,status,key,`+hasRecipient+`
+			FROM jobs WHERE status IN ('running','canceling') ORDER BY id LIMIT 1`).Scan(&j.ID, &j.raw, &j.Start, &j.Attempt, &j.Log, &dispatched, &status, &j.key, &live)
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// The last requester can withdraw even after the runner selected
+		// this job. Reinspect the state on each pass through recovery.
+		if status == "canceling" {
+			if _, err := a.db.Exec("UPDATE jobs SET status='canceled',finished=? WHERE id=? AND status='canceling'", now(), j.ID); err != nil {
+				return err
+			}
+			continue
+		}
+		if j.Input, err = activeInput(j.ID, j.raw, j.key, live); err != nil {
+			return err
+		}
+		if j.Log != a.jobLog(j.ID, j.Attempt) {
+			return inconsistent(fmt.Sprintf("interrupted job %d has a mismatched log path", j.ID))
+		}
+		fault("runner-recovery-selected")
+		if !j.canReopen(dispatched) {
+			result := runner.Result{Outcome: "setup", Validation: "execution interrupted", ExitCode: -1}
+			switch {
+			case !dispatched:
+				result.Diagnostic = "runner stopped before dispatch. Review the inputs before requesting a fresh check"
+			case private(j.Log, false) == nil:
+				result.Log = j.Log
+				result.Diagnostic = "inspect retained log before requesting a fresh check"
+			default:
+				result.Diagnostic = "execution interrupted with no confirmed log. Inspect the command's effects before requesting another check"
+			}
+			r := Receipt{Job: j.ID, Attempt: j.Attempt, Input: j.Input, Started: j.Start, Finished: now(),
+				Result: result}
+			if j.Input.Final {
+				r.Stale = "final interrupted; no retry"
+			}
+			if err = a.complete(r); err != nil {
+				return err
+			}
+		} else if err = a.tx(func(tx *sql.Tx) error {
+			res, err := tx.Exec("UPDATE jobs SET status='queued' WHERE id=? AND status='running'", j.ID)
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n == 0 {
+				return err
+			}
+			return a.record(tx, "runner-recovery", j.Input.Task, fmt.Sprintf("reopen original job %d, retained attempt %d", j.ID, j.Attempt))
+		}); err != nil {
+			return err
+		}
+	}
+}
+func (j execution) canReopen(dispatched bool) bool {
+	return !dispatched && !j.Input.Final && j.Attempt < 2
+}
+
+func requiresEnvironment(job int64, cause error) error {
+	return missing("job %d remains queued. Use atc run in the submitting environment. Inspect atc jobs for request IDs before canceling or resubmitting. %v", job, cause)
+}
+
+func (a *App) dequeue() (execution, error) {
+	// Each submitting client wakes a worker with its own environment.
+	// Skip jobs belonging to an incompatible waiting worker without ever
+	// persisting environment values. Runtime validation is outside a tx.
+	for {
+		var j execution
+		pinned := os.Getenv("ATC_RUN_RECIPE")
+		var retained error
+		rows, err := a.db.Query(`SELECT id,input,attempts,key,`+activeJob+` FROM jobs WHERE status='queued'
+            ORDER BY CASE WHEN submitted<? THEN -1 ELSE priority END,id`, now()-300000)
+		if err != nil {
+			return j, err
+		}
+		for rows.Next() {
+			var c execution
+			var live bool
+			if err = rows.Scan(&c.ID, &c.raw, &c.Attempt, &c.key, &live); err != nil {
+				rows.Close()
+				return j, err
+			}
+			if c.Input, err = activeInput(c.ID, c.raw, c.key, live); err != nil {
+				rows.Close()
+				return j, err
+			}
+			if pinned != "" && pinned == c.Input.Recipe.Digest {
+				j = c
+				break
+			}
+			if e := c.Input.Recipe.Validate(); e != nil {
+				// Only a foreground recovery needs to report leftover
+				// jobs. Other submitters may have a compatible runner
+				// already waiting for this lock.
+				if pinned == "" && retained == nil {
+					retained = requiresEnvironment(c.ID, e)
+				}
+				continue
+			}
+			j = c
+			break
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return j, err
+		}
+		if err = rows.Close(); err != nil {
+			return j, err
+		}
+		if j.ID == 0 {
+			return j, retained
+		}
+		j.Attempt++
+		j.Start = now()
+		j.Log = a.jobLog(j.ID, j.Attempt)
+		res, err := a.db.Exec("UPDATE jobs SET status='running',started=?,attempts=?,log=? WHERE id=? AND status='queued'", j.Start, j.Attempt, j.Log, j.ID)
+		if err != nil {
+			return j, err
+		}
+		if count, e := res.RowsAffected(); e != nil || count > 0 {
+			return j, e
+		}
+	}
+}
+func (a *App) execute(j execution) Receipt {
+	in := j.Input
+	r := Receipt{Job: j.ID, Input: in, Started: j.Start, Attempt: j.Attempt, Result: runner.Result{Outcome: "setup", ExitCode: -1, Validation: "not run"}}
+	if in.Final {
+		if r.Stale = a.finalDrift(in); r.Stale != "" {
+			r.Finished = now()
+			return r
+		}
+	}
+	if err := a.repo.Verify(in.Commit); err != nil {
+		r.Result.Diagnostic = err.Error()
+		r.Finished = now()
+		return r
+	}
+	s, err := a.load()
+	if err != nil || s.Project.Trusted != in.Recipe.ConfigDigest {
+		r.Result.Diagnostic = "policy approval unavailable or changed"
+		r.Finished = now()
+		return r
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				var status string
+				if err := a.db.QueryRow("SELECT status FROM jobs WHERE id=?", j.ID).Scan(&status); err != nil || status != "running" {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	r.Result = runner.Run(ctx, runner.Request{Root: a.repo.Root, State: a.dir, Store: a.repo.Store, Format: a.repo.Format,
+		Commit: in.Commit, Tree: in.Tree, Log: j.Log, Recipe: in.Recipe, Final: in.Final})
+	cancel()
+	<-finished
+	if in.Final {
+		r.Stale = a.finalDrift(in)
+		// Exhausting a command's configured time leaves no passing
+		// evidence. It does not by itself mean the inputs changed.
+		uncertified := r.Result.InputValidationFailed || r.Result.Outcome == "passed" || r.Result.Outcome == "failed"
+		if r.Stale == "" && !r.Result.Valid && r.Result.Outcome != "canceled" && uncertified {
+			r.Stale = "verification inputs could not be certified"
+		}
+	}
+	r.Finished = now()
+	return r
+}
+func (a *App) complete(r Receipt) error {
+	return a.tx(func(tx *sql.Tx) error {
+		s, err := a.read(tx)
+		if err != nil {
+			return err
+		}
+		if r.Input.Final && r.Stale == "" {
+			r.Stale = current(s, r.Input)
+		}
+		rows, err := tx.Query("SELECT id,worker,submitted FROM requests WHERE job=? AND receipt IS NULL ORDER BY id", r.Job)
+		if err != nil {
+			return err
+		}
+		var recipients []Receipt
+		for rows.Next() {
+			item := r
+			if err = rows.Scan(&item.Request, &item.Worker, &item.Submitted); err != nil {
+				rows.Close()
+				return err
+			}
+			item.QueueMS = max(int64(0), item.Started-item.Submitted)
+			recipients = append(recipients, item)
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err = rows.Close(); err != nil {
+			return err
+		}
+		historical := current(s, r.Input) != ""
+		// Each requester gets its own receipt. Alert the current owner
+		// once for a failed job only if they have no receipt already.
+		notify := ""
+		if t := s.Tasks[r.Input.Task]; t != nil && !r.passed() && !historical && r.Stale == "" && r.Input.Selector != "checkpoint" {
+			notify = t.Owner
+			for _, item := range recipients {
+				if item.Worker == notify {
+					notify = ""
+					break
+				}
+			}
+		}
+		for _, item := range recipients {
+			if _, err = tx.Exec("UPDATE requests SET receipt=? WHERE id=? AND receipt IS NULL", encode(item), item.Request); err != nil {
+				return err
+			}
+			msg := fmt.Sprintf("request %d %s %s", item.Request, item.Input.Recipe.Profile, item.Result.Outcome)
+			if item.Stale != "" {
+				msg += " (stale final)"
+			} else {
+				if historical {
+					msg += " (historical)"
+				}
+				if !item.Result.Valid {
+					msg += " (unverified)"
+				}
+			}
+			if err = a.event(tx, "receipt", item.Input.Task, msg, item.Worker); err != nil {
+				return err
+			}
+			if notify != "" {
+				if err = a.event(tx, "check-failure", item.Input.Task, msg, notify); err != nil {
+					return err
+				}
+				notify = ""
+			}
+		}
+		status := "finished"
+		if len(recipients) == 0 {
+			status = "canceled"
+		}
+		_, err = tx.Exec("UPDATE jobs SET status=?,finished=?,result=? WHERE id=?", status, r.Finished, encode(r), r.Job)
+		return err
+	})
+}
+
+const jobsByStatus int64 = -1
+
+func jobsView(q query, n int, worker string, after int64) ([]M, error) {
+	// Keep the current execution ahead of a potentially long backlog.
+	// A job ID is not a wait handle, especially after a requester cancels.
+	// Use immutable IDs for paging. The status order can change between
+	// calls, which would skip work or display it twice with an offset.
+	// All active jobs plus the newest n jobs contain the first n
+	// results, even if every active job is old. Filter by ID before
+	// reading large receipts and request lists from the entire history.
+	bound := int64(n)
+	order := `WHERE id IN (
+            SELECT id FROM jobs WHERE status IN ('running','canceling','queued')
+            UNION SELECT id FROM (SELECT id FROM jobs ORDER BY id DESC LIMIT ?)
+        ) ORDER BY CASE WHEN status IN ('running','canceling') THEN 0
+            WHEN status='queued' THEN 1 ELSE 2 END, id DESC`
+	if after != jobsByStatus {
+		order = "WHERE id>? ORDER BY id"
+		bound = after
+	}
+	rows, err := q.Query(`SELECT id,status,input,submitted,coalesce(started,0),coalesce(finished,0),attempts,
+        coalesce(json_extract(result,'$.result.outcome'),''),coalesce(json_extract(result,'$.stale'),''),
+        coalesce(json_extract(result,'$.result.valid'),0),
+        (SELECT json_group_array(id) FROM requests WHERE job=jobs.id),
+        (SELECT coalesce(min(CASE WHEN worker=? THEN id END),min(id),0)
+           FROM requests WHERE job=jobs.id AND receipt IS NULL)
+        FROM jobs `+order+" LIMIT ?", worker, bound, n)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []M{}
+	for rows.Next() {
+		var id, submitted, started, finished, wait int64
+		var raw, status, outcome, stale, requests string
+		var attempts int
+		var valid bool
+		if err = rows.Scan(&id, &status, &raw, &submitted, &started, &finished, &attempts, &outcome, &stale, &valid, &requests, &wait); err != nil {
+			return nil, err
+		}
+		var in Input
+		if err = json.Unmarshal([]byte(raw), &in); err != nil {
+			return nil, err
+		}
+		row := M{"id": id, "status": status, "requests": json.RawMessage(requests), "submitted": submitted, "started": started, "finished": finished, "attempts": attempts,
+			"selector": in.Selector, "task": in.Task, "commit": in.Commit, "profile": in.Recipe.Profile, "final": in.Final, "outcome": outcome, "valid": valid, "stale": stale}
+		if wait != 0 {
+			row["wait_request"] = wait
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}

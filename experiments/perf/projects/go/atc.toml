@@ -1,0 +1,15 @@
+[quick]
+command = ["go", "build", "./..."]
+env = ["GOPROXY", "GOMAXPROCS", "GOCACHE", "GOTOOLCHAIN"]
+
+[checks.all]
+command = ["go", "test", "-count=1", "./..."]
+env = ["GOPROXY", "GOMAXPROCS", "GOCACHE", "GOTOOLCHAIN"]
+
+[checks.busy]
+command = ["python3", "-I", "busy.py"]
+env = ["GOPROXY", "GOMAXPROCS", "GOCACHE", "GOTOOLCHAIN", "PERF_GATE"]
+timeout_seconds = 180
+
+[runner]
+tools = ["go"]

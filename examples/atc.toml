@@ -1,4 +1,4 @@
-# Proposed ATC configuration for a Node project with a package-lock.json.
+# ATC configuration for a Node project with a package-lock.json.
 # ATC uses native Git for private history. There is no provider to configure.
 # The project owner reviews these commands before automatic execution.
 # quick runs in the live checkout. prepare and checks run at pinned revisions.

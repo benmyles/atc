@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 from urllib.request import urlopen
 
+from judge.policy import CACHES, OUTPUTS
+
 HERE = Path(__file__).resolve().parent
 PROJECTS = json.loads((HERE / "projects.json").read_text())
 APPS = json.loads((HERE / "apps.json").read_text())
@@ -51,10 +53,19 @@ def port_task(root, spec):
     size = (len(files), sum(len(p.read_bytes().splitlines()) for p in files))
     if size != (spec["files"], spec["lines"]) or size[0] < 30 or size[1] < 5000:
         raise ValueError(f"Unexpected source scope {size} for {spec['repository']}")
-    if len(spec["contracts"]) < 8:
-        raise ValueError("A scored app needs at least eight behavior groups")
+    if len(spec["contracts"]) != 8:
+        raise ValueError("A scored app needs exactly eight behavior groups")
     tasks = "\n".join(f"- {text}" for text in spec["contracts"])
     tests = "\n".join(spec["tests"])
+    extension = ("Match the pinned executable's exit status, stdout and stderr byte for "
+                 "byte, including error locations and output order.")
+    if spec["repository"] == APPS["ripgrep"]["repository"]:
+        extension += (" For --json, object serialization and elapsed clock values may "
+                      "differ. Preserve JSON Lines record order, byte offsets, all "
+                      "counters and complete duration fields.")
+    if spec["repository"] in (APPS["credo"]["repository"], APPS["commitlint"]["repository"]):
+        from judge.linters_contract import CONTRACTS
+        extension = CONTRACTS[spec["repository"]]
     return f"""# Port {spec['repository']} from {spec['source']} to {spec['target']}
 
 {spec['goal']}
@@ -70,7 +81,8 @@ applicable, automated tests and concise build and usage documentation.
 {tasks}
 
 Support all eight groups through one executable. Organize substantial logic
-across cohesive modules with explicit interfaces. Exercise at least three
+across at least six subsystems and eight substantive implementation files
+with explicit interfaces. Exercise at least three
 cross-module scenarios and add tests for failures. Include no upstream binary,
 wrapper, port of the entire application from elsewhere, or call to a substitute
 implementation. Stay within the supplied offline dependency policy.
@@ -81,10 +93,57 @@ reference, and invokes `{spec['entry']}`. Its acceptance commands include
 ```sh
 {tests}
 ```
+
+{extension}
 """
 
 
-def prepare(name, cache, destination, pristine=False):
+def profile(name):
+    """The same native acceptance commands are available to both arms."""
+    tests = APPS[name]["tests"]
+    # Each invocation gets a private copy of the read-only initial dependency
+    # cache. A verification checkout cannot share a live writable installation.
+    seed = " ".join(CACHES[name])
+    setup = ("set -eu\n" +
+             f"for d in {seed}; do\n"
+             '  if [ ! -d "$HOME/$d" ]; then cp -R "/opt/offline/$d" "$HOME/$d"; fi\n'
+             'done\n' +
+             {"gojq": 'export CARGO_HOME="$HOME/cargo" CARGO_NET_OFFLINE=true',
+              "ripgrep": ('export GOMODCACHE="$HOME/go" GOCACHE="$HOME/gocache" '
+                          'GOPROXY=off GOSUMDB=off GOFLAGS=-mod=readonly GOTOOLCHAIN=local '
+                          'GOWORK=off CGO_ENABLED=0'),
+              "credo": 'export npm_config_cache="$HOME/npm" npm_config_offline=true',
+              "commitlint": 'export HEX_HOME="$HOME/hex" MIX_HOME="$HOME/mix" HEX_OFFLINE=1'
+              }[name] + "\ncd port\n")
+
+    def command(lines):
+        return "command = " + json.dumps(["sh", "-ec", setup + "\n".join(lines)]) + "\n"
+
+    # Live commands share the team's writable caches. The runner sees a
+    # separate HOME and reaches the same tools via a frozen PATH.
+    quick = {"gojq": ["cargo", "check", "--locked"], "ripgrep": ["go", "test", "-run", "^$", "./..."],
+             "credo": ["npm", "run", "build"],
+             "commitlint": ["env", "MIX_ENV=test", "mix", "compile"]}[name]
+    tools = {"gojq": ["cargo", "rustc", "cc"], "ripgrep": ["go"],
+             "credo": ["node", "npm"], "commitlint": ["mix", "elixir", "erl"]}[name]
+    env = {"gojq": ["CARGO_BUILD_JOBS"], "ripgrep": ["GOMAXPROCS", "GOROOT"],
+           "credo": [], "commitlint": ["ERL_FLAGS"]}[name]
+    config = ("lease_seconds = 7200\n\n[runner]\ntools = " + json.dumps(tools)
+              + '\n\n[quick]\ncwd = "port"\ncommand = ' + json.dumps(quick) + "\n\n")
+    if name == "credo":
+        config += ("[prepare.node]\n" + command(tests[:1]) +
+                   'inputs = ["port/package.json", "port/package-lock.json", "port/.npmrc"]\n'
+                   'outputs = ["port/node_modules"]\n\n'
+                   '[checks.all]\nprepare = ["node"]\n')
+        tests = tests[1:]
+    else:
+        config += "[checks.all]\n"
+    if name in ("gojq", "commitlint"):
+        config += 'caches = ["port/' + OUTPUTS[name][0] + '"]\n'
+    return config + "env = " + json.dumps(env) + "\n" + command(tests) + "timeout_seconds = 1800\n"
+
+
+def prepare(name, cache, destination, pristine=False, policy=""):
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
     if name == "port":
@@ -108,7 +167,12 @@ def prepare(name, cache, destination, pristine=False):
             bundle_dir.mkdir()
             root.rename(bundle_dir / "reference")
             (bundle_dir / "port").mkdir()
-            (bundle_dir / "TASK.md").write_text(prompt)
+            (bundle_dir / "TASK.md").write_text(prompt + "\n" + policy)
+            # Keep the unmodified reference, including upstream symlinks,
+            # outside both arms' Git inputs and all detached verifications.
+            ignored = "".join(f"/port/{path}\n" for path in OUTPUTS[name])
+            (bundle_dir / ".gitignore").write_text("/reference/\n" + ignored)
+            (bundle_dir / "atc.toml").write_text(profile(name))
             bundle_dir.rename(destination)
             return
         if not pristine:

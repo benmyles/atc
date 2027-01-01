@@ -1,0 +1,23 @@
+[quick]
+command = ["mix", "compile", "--warnings-as-errors"]
+env = ["ERL_FLAGS"]
+
+[prepare.assets]
+command = ["npm", "ci", "--install-links", "--offline", "--ignore-scripts", "--no-audit", "--no-fund"]
+inputs = ["package.json", "package-lock.json", ".npmrc", "assets/money-v1", "assets/money-v2"]
+outputs = ["node_modules"]
+
+[checks.all]
+prepare = ["assets"]
+command = ["mix", "test"]
+env = ["ERL_FLAGS"]
+caches = ["_build"]
+
+[checks.assets]
+prepare = ["assets"]
+command = ["npm", "test"]
+env = ["ERL_FLAGS"]
+caches = ["_build"]
+
+[runner]
+tools = ["node", "npm", "elixir", "erl"]

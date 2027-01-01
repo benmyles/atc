@@ -1,0 +1,630 @@
+{
+  "validated_utc_date": "2027-01-01",
+  "duration_hours": 6,
+  "version": "0.2.2",
+  "cli_envelope": 1,
+  "sqlite_schema": 3,
+  "binary_sha256": "209f211fa19a74e55057a4903e2de56286da34de328cfc0da5444a5f22e976c5",
+  "platform": "linux/amd64",
+  "git": "2.98.0",
+  "python": "3.15.3",
+  "live_team_launches_during_hunt": 0,
+  "prior_live_team_launches": 10,
+  "recorded_fixes": 159,
+  "distinct_named_tests_in_hunt_record": 175,
+  "go_race": {
+    "live-source": {
+      "toolchain": "1.27.5",
+      "shuffle": 310991,
+      "passed_top_level": 344,
+      "passed_including_subtests": 689,
+      "skipped_direct_invocation": [
+        "runner.TestVerificationHelper"
+      ],
+      "top_level_by_package": {
+        "atc": 224,
+        "clients": 15,
+        "delivery": 20,
+        "gitstore": 38,
+        "integration": 1,
+        "restoreio": 14,
+        "runner": 32
+      }
+    },
+    "minimum-source": {
+      "toolchain": "1.25.0",
+      "shuffle": 11211,
+      "passed_top_level": 344,
+      "passed_including_subtests": 689,
+      "skipped_direct_invocation": [
+        "runner.TestVerificationHelper"
+      ],
+      "top_level_by_package": {
+        "atc": 224,
+        "clients": 15,
+        "delivery": 20,
+        "gitstore": 38,
+        "integration": 1,
+        "restoreio": 14,
+        "runner": 32
+      }
+    },
+    "review-trial": {
+      "toolchain": "1.27.5",
+      "shuffle": 71,
+      "passed_top_level": 344,
+      "passed_including_subtests": 689,
+      "skipped_direct_invocation": [
+        "runner.TestVerificationHelper"
+      ],
+      "top_level_by_package": {
+        "atc": 224,
+        "clients": 15,
+        "delivery": 20,
+        "gitstore": 38,
+        "integration": 1,
+        "restoreio": 14,
+        "runner": 32
+      }
+    }
+  },
+  "linked_worktrees": [
+    {
+      "format": "sha1",
+      "worktrees": 6,
+      "rounds": 20,
+      "saves": 120,
+      "replays": 120,
+      "rejected_foreign_plans": 120,
+      "receipts": 120,
+      "rejected_foreign_sessions": 6,
+      "seconds": 38.113
+    },
+    {
+      "format": "sha256",
+      "worktrees": 6,
+      "rounds": 20,
+      "saves": 120,
+      "replays": 120,
+      "rejected_foreign_plans": 120,
+      "receipts": 120,
+      "rejected_foreign_sessions": 6,
+      "seconds": 39.295
+    }
+  ],
+  "file_selection": [
+    {
+      "format": "sha1",
+      "files": 1024,
+      "intent": 1024,
+      "argument_bytes": 134442,
+      "review_bytes": 805695,
+      "seconds": 26.247
+    },
+    {
+      "format": "sha256",
+      "files": 1024,
+      "intent": 1024,
+      "argument_bytes": 134442,
+      "review_bytes": 854943,
+      "seconds": 25.598
+    }
+  ],
+  "extra_race_repetitions": {
+    "shuffle": 11047,
+    "repetitions": 5,
+    "passed_top_level": 140,
+    "cases": [
+      "TestBoardReadsCommittedSnapshotDuringCheckpoint",
+      "TestCancelWhileRunnerIsRecovering",
+      "TestCheckpointLastMomentRejectionReleasesReservation",
+      "TestCheckpointRechecksVersionAtTransactionEnd",
+      "TestClaimRechecksCompleteGroupAfterPreflight",
+      "TestDeliveryRecordsConfirmationAfterSessionStop",
+      "TestDispatchRechecksTheSelectedRequest",
+      "TestDoctorDistinguishesSimultaneousCheckoutChanges",
+      "TestExportStopsAtLateTaskBlocker",
+      "TestInterruptedMoveWithIdenticalEdits",
+      "TestLeaseExpiresDuringCheckpointTransaction",
+      "TestLinkedWorkersRejectCrossedSessionsAndPlans",
+      "TestLiveDiffRequiresSupportedDiscovery",
+      "TestLiveDiffSurvivesPrunedBase",
+      "TestLiveDiffTracksAdvancedHead",
+      "TestMoveSurvivesOneLeaseExpiring",
+      "TestProbesAndStatusKeepTemporaryDataOutsideTheCheckout",
+      "TestPublicationRechecksExactExportReceipts",
+      "TestPublishChecksLastApprovalBeforeSending",
+      "TestQuickReservationsSurviveCoordinatorLoss",
+      "TestRawDiscoveryDuringAttributeChanges",
+      "TestReleaseRechecksFilesBeforeFreeingGroup",
+      "TestRestoreBlockerAtLiveWriteBoundary",
+      "TestReviewedMoveUsesOneLeaseDeadline",
+      "TestScratchStatusPreservesSplitIndex",
+      "TestScratchStatusWithUnavailableTempDir",
+      "TestStatusIgnoresUncommittedConversionRules",
+      "TestStopDuringQuickPreservesReservation"
+    ]
+  },
+  "notes": [
+    "The additional repeated cases are already among the full suites' tests.",
+    "CLI coverage counts only child invocations made by the coordinator tests before the linked-worktree test was added.",
+    "Workflow timings describe synthetic tests under concurrent host load. Actions include expected conflicts, cancellations and deliberately failing commands. Client publications are private task checkpoints.",
+    "The linked worktree runs used six checkouts and reused labels, task numbers, paths and request IDs.",
+    "Offline observations include a second ripgrep block. They do not measure live team productivity."
+  ],
+  "comparisons_after_git_collection": 24,
+  "cli_statement_coverage_percent": {
+    "atc": 85.6,
+    "clients": 54.0,
+    "delivery": 67.8,
+    "gitstore": 75.6,
+    "restoreio": 69.9,
+    "runner": 67.0
+  },
+  "fuzz": {
+    "minutes_per_target": 5,
+    "parallel": 2,
+    "executions": {
+      "FuzzCLIArgs": 10404332,
+      "FuzzHook": 10779151,
+      "FuzzParseDiffStat": 21286397,
+      "FuzzParseTree": 15568041,
+      "FuzzRelativePaths": 21350501
+    },
+    "total": 79388422
+  },
+  "offline": {
+    "tests_passed": 125,
+    "native_git_assertions": 6,
+    "matched_reference_observations": [
+      {
+        "case": "gojq",
+        "observations": 135
+      },
+      {
+        "case": "ripgrep",
+        "observations": 139
+      },
+      {
+        "case": "credo",
+        "observations": 143
+      },
+      {
+        "case": "commitlint",
+        "observations": 231
+      },
+      {
+        "case": "ripgrep",
+        "observations": 139
+      }
+    ],
+    "synthetic_grade_rejected": true,
+    "tampered_corpus_refused": true
+  },
+  "native_config_checks": [
+    "codex codex-cli 0.180.0",
+    "claude 2.1.358 (Claude Code)",
+    "droid 1.29.0",
+    "agy 1.6.7"
+  ],
+  "tooling": {
+    "staticcheck": "2026.1 (v0.7.0)",
+    "ruff": "0.14.14",
+    "ruff_unchanged_study_import_warnings": 2
+  },
+  "watcher": {
+    "events_in_backlog": 30,
+    "pages": 10,
+    "subsequent_events_received_once": 1,
+    "unread_notices": 29,
+    "output_modes_tested": 3
+  },
+  "upgrade_sources": [
+    "0.1.1",
+    "0.2.0",
+    "0.2.1"
+  ],
+  "historical_receipts_verified": 15,
+  "interrupted_queues_recovered": 3,
+  "workflow_cli_invocations_excluding_verification": 64435,
+  "workflow_models": {
+    "queue": {
+      "seed": 48731,
+      "steps": 125,
+      "tasks": 12,
+      "object_format": "sha256",
+      "seconds": 339.664,
+      "calls": 16205,
+      "generations": 126,
+      "actions": {
+        "owner_alerts": 78,
+        "canceled": 1348,
+        "completed": 1652,
+        "historical": 459,
+        "jobs": 828,
+        "joined": 2172
+      }
+    },
+    "moves": {
+      "seed": 91831,
+      "steps": 480,
+      "tasks": 4,
+      "object_format": "sha256",
+      "seconds": 874.235,
+      "calls": 13031,
+      "generations": 960,
+      "actions": {
+        "distinct": 242,
+        "edit_before": 132,
+        "stop": 229,
+        "identical": 238,
+        "edit_after": 111,
+        "edit_none": 237,
+        "handoff": 238,
+        "joint_review": 124
+      }
+    },
+    "clients": {
+      "seed": 35871,
+      "steps": 60,
+      "tasks": 12,
+      "object_format": "sha256",
+      "seconds": 493.493,
+      "calls": 5822,
+      "generations": 720,
+      "actions": {
+        "losing_claims": 231,
+        "winning_claims": 21,
+        "published": 720,
+        "retried": 720,
+        "requests": 180,
+        "executions": 38
+      }
+    },
+    "files": {
+      "seed": 30941,
+      "steps": 4800,
+      "tasks": 12,
+      "object_format": "sha1",
+      "seconds": 1088.967,
+      "calls": 14085,
+      "generations": 618,
+      "actions": {
+        "edit": 1404,
+        "claim": 427,
+        "save": 633,
+        "handoff": 305,
+        "note": 339,
+        "restart": 302,
+        "conflict": 299,
+        "inspect": 329,
+        "release": 202,
+        "renew": 215,
+        "done": 87,
+        "restore": 194,
+        "verify": 64
+      }
+    },
+    "stacks": {
+      "seed": 310991,
+      "steps": 1600,
+      "tasks": 18,
+      "object_format": "sha256",
+      "seconds": 2257.48,
+      "calls": 10726,
+      "generations": 2024,
+      "actions": {
+        "edit": 664,
+        "link": 1356,
+        "stack": 145,
+        "reviewed_restack": 214,
+        "sibling_restack": 333,
+        "via": 10,
+        "grouped_restack": 4,
+        "multi_root_restack": 1
+      }
+    },
+    "drift": {
+      "seed": 29117,
+      "steps": 1500,
+      "tasks": 9,
+      "object_format": "sha256",
+      "seconds": 2009.696,
+      "calls": 4566,
+      "generations": 9,
+      "actions": {
+        "write": 440,
+        "branch_changes": 79,
+        "external_commits": 215,
+        "conversion": 750,
+        "undo": 252,
+        "staged": 429,
+        "crlf": 93,
+        "remove": 265,
+        "binary": 273,
+        "mode": 177
+      }
+    },
+    "verification": {
+      "seed": 11211,
+      "object_format": "sha256",
+      "verified": 1200,
+      "seconds": 552.437,
+      "actions": {
+        "latest": 348,
+        "steps_reused": 1283,
+        "steps_prepared": 1117,
+        "fail": 41,
+        "historical": 88,
+        "alter": 36,
+        "outputs_changed": 125,
+        "corrupt-B": 59,
+        "clean": 19,
+        "corrupt-A": 70,
+        "edit-src": 152,
+        "mutate": 30,
+        "env": 64,
+        "final": 42,
+        "switch": 48,
+        "edit-b": 97,
+        "edit-a": 106
+      }
+    }
+  },
+  "performance": {
+    "interleaved_profile": {
+      "atc": "209f211fa19a74e55057a4903e2de56286da34de328cfc0da5444a5f22e976c5",
+      "commands": 713,
+      "groups": 127,
+      "paired_ms": {
+        "go": {
+          "quick.warm": {
+            "n": 20,
+            "median": 7.283,
+            "maximum": 14.186,
+            "p95": 13.761
+          },
+          "verify.warm": {
+            "n": 20,
+            "median": 155.839,
+            "maximum": 161.489,
+            "p95": 160.674
+          }
+        },
+        "rust": {
+          "quick.warm": {
+            "n": 20,
+            "median": 6.831,
+            "maximum": 18.195,
+            "p95": 17.708
+          },
+          "verify.warm": {
+            "n": 20,
+            "median": 197.041,
+            "maximum": 204.632,
+            "p95": 204.507
+          }
+        },
+        "elixir": {
+          "quick.warm": {
+            "n": 20,
+            "median": 7.425,
+            "maximum": 18.221,
+            "p95": 15.601
+          },
+          "verify.warm": {
+            "n": 20,
+            "median": 299.582,
+            "maximum": 313.801,
+            "p95": 311.348
+          }
+        },
+        "typescript": {
+          "quick.warm": {
+            "n": 20,
+            "median": 8.048,
+            "maximum": 18.692,
+            "p95": 17.075
+          },
+          "verify.warm": {
+            "n": 20,
+            "median": 399.91,
+            "maximum": 427.041,
+            "p95": 418.522
+          }
+        }
+      },
+      "checkpoint_ms": {
+        "claim_preview_apply": {
+          "n": 5,
+          "median": 332.654,
+          "maximum": 366.823,
+          "p95": 366.823
+        },
+        "preview_apply": {
+          "n": 5,
+          "median": 290.503,
+          "maximum": 330.183,
+          "p95": 330.183
+        },
+        "apply": {
+          "n": 5,
+          "median": 236.329,
+          "maximum": 275.448,
+          "p95": 275.448
+        }
+      },
+      "restart_ms": {
+        "n": 5,
+        "median": 210.562,
+        "maximum": 213.798,
+        "p95": 213.798
+      },
+      "pins": {
+        "edited": 10,
+        "end": 26,
+        "initial": 1,
+        "recovered": 20
+      }
+    },
+    "alternating_pairs": {
+      "builds": {
+        "before": "84070a535ecd98c41ccc9dc7fc806bbeb073dd2d7ddfd0e4b755065843f6aa2d",
+        "after": "209f211fa19a74e55057a4903e2de56286da34de328cfc0da5444a5f22e976c5"
+      },
+      "queue_50_ms": {
+        "jobs --limit 12": {
+          "before": {
+            "n": 30,
+            "median": 4.44,
+            "p95": 5.043,
+            "maximum": 5.074
+          },
+          "after": {
+            "n": 30,
+            "median": 4.516,
+            "p95": 4.905,
+            "maximum": 4.933
+          }
+        },
+        "status --mine": {
+          "before": {
+            "n": 30,
+            "median": 17.366,
+            "p95": 18.127,
+            "maximum": 18.988
+          },
+          "after": {
+            "n": 30,
+            "median": 20.948,
+            "p95": 22.06,
+            "maximum": 22.32
+          }
+        },
+        "next --mine": {
+          "before": {
+            "n": 30,
+            "median": 17.294,
+            "p95": 18.361,
+            "maximum": 18.768
+          },
+          "after": {
+            "n": 30,
+            "median": 20.918,
+            "p95": 21.972,
+            "maximum": 22.443
+          }
+        }
+      },
+      "queue_25000_ms": {
+        "jobs --limit 12": {
+          "before": {
+            "n": 30,
+            "median": 108.487,
+            "p95": 110.559,
+            "maximum": 110.986
+          },
+          "after": {
+            "n": 30,
+            "median": 4.588,
+            "p95": 5.021,
+            "maximum": 5.068
+          }
+        },
+        "status --mine": {
+          "before": {
+            "n": 30,
+            "median": 161.237,
+            "p95": 164.134,
+            "maximum": 168.034
+          },
+          "after": {
+            "n": 30,
+            "median": 22.778,
+            "p95": 23.75,
+            "maximum": 24.198
+          }
+        },
+        "next --mine": {
+          "before": {
+            "n": 30,
+            "median": 162.957,
+            "p95": 166.149,
+            "maximum": 167.102
+          },
+          "after": {
+            "n": 30,
+            "median": 22.827,
+            "p95": 24.164,
+            "maximum": 24.353
+          }
+        }
+      },
+      "receipt_ms": {
+        "ms": {
+          "before": {
+            "n": 40,
+            "median": 138.81,
+            "p95": 163.282,
+            "maximum": 227.927
+          },
+          "after": {
+            "n": 40,
+            "median": 140.677,
+            "p95": 168.893,
+            "maximum": 170.008
+          },
+          "saved": {
+            "n": 40,
+            "median": -2.162,
+            "p95": 4.084,
+            "maximum": 65.496
+          },
+          "lower": 10
+        },
+        "return_ms": {
+          "before": {
+            "n": 40,
+            "median": 26.896,
+            "p95": 31.333,
+            "maximum": 33.766
+          },
+          "after": {
+            "n": 40,
+            "median": 27.857,
+            "p95": 33.927,
+            "maximum": 34.583
+          },
+          "saved": {
+            "n": 40,
+            "median": -0.934,
+            "p95": 4.713,
+            "maximum": 7.005
+          },
+          "lower": 11
+        },
+        "cpu_ms": {
+          "before": {
+            "n": 40,
+            "median": 50.678,
+            "p95": 51.959,
+            "maximum": 52.29
+          },
+          "after": {
+            "n": 40,
+            "median": 53.312,
+            "p95": 54.474,
+            "maximum": 56.036
+          },
+          "saved": {
+            "n": 40,
+            "median": -2.773,
+            "p95": -0.992,
+            "maximum": -0.625
+          },
+          "lower": 0
+        }
+      }
+    }
+  }
+}

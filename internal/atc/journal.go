@@ -1,0 +1,149 @@
+package atc
+
+import (
+	"maps"
+	"slices"
+)
+
+// Verify the durable proposal before consulting mutable preconditions.
+// Stale leases may justify abandoning a candidate. A broken record cannot
+// tell us which candidate or live writes the user would be retiring.
+func (it *intent) validJournal(s *State, action, worker, phase string) bool {
+	p := &it.Plan
+	if it.ID != s.Pending || p.Action != action || p.Worker != worker ||
+		p.Generation != s.Generation || p.Identity != s.Project.Identity ||
+		p.Base != s.Project.Base || p.Index != s.Project.Index || p.Integration != s.Integration ||
+		phase == "writing" && action != "restore" {
+		return false
+	}
+	if action == "checkpoint" || action == "restore" {
+		if !p.validSelection(s.Reserved) {
+			return false
+		}
+	} else if len(s.Reserved) != 0 || len(p.Leases) != 0 {
+		return false
+	}
+	if action == "restack" && p.checkBranchScope(s) != nil {
+		return false
+	}
+	if phase == "intent" {
+		return it.Integration == "" && it.NewTip == "" && it.Checkpoint == nil &&
+			len(it.Restacked) == 0 && slices.Contains([]string{"checkpoint", "depends", "restack", "restore", "reconcile"}, action)
+	}
+	if it.Integration == "" {
+		return false
+	}
+	if action == "reconcile" {
+		if p.Reconcile == nil || it.NewTip != "" || it.Checkpoint != nil {
+			return false
+		}
+		want := p.Reconcile.Head
+		if want == p.Base {
+			want = p.Integration
+		}
+		return it.Integration == want
+	}
+	t := s.Tasks[p.Task]
+	if t == nil || t.head() != p.Current {
+		return false
+	}
+	switch action {
+	case "restack":
+		return it.Checkpoint == nil && it.NewTip == "" && it.validBranchEntries(s)
+	case "depends":
+		if t.Tip == "" {
+			return it.NewTip == "" && it.Checkpoint == nil
+		}
+	case "checkpoint", "restore":
+		if t.Parent != p.Parent || t.ParentTip != p.ParentTip {
+			return false
+		}
+	default:
+		return false
+	}
+	cp := it.Checkpoint
+	if cp == nil || it.NewTip == "" || cp.Commit != it.NewTip || cp.Task != p.Task ||
+		cp.Number != t.Number+1 || cp.Action != action || cp.Operation != it.ID ||
+		cp.Worker != p.Worker || cp.Session != p.Session || cp.Message != it.Message ||
+		cp.Base != p.Base || cp.ParentTask != p.Parent || cp.Parent != p.ParentTip ||
+		!slices.Equal(cp.Paths, p.Paths) {
+		return false
+	}
+	previous, source := p.Current, p.Source
+	members := taskMembers(s, p.Task)
+	if action == "depends" {
+		previous, source = p.ParentTip, t.Tip
+		members = taskMembers(s, p.Parent)
+		if p.PinnedAncestors != nil {
+			members = maps.Clone(p.PinnedAncestors)
+		}
+	}
+	members[p.Task] = it.NewTip
+	return cp.Previous == previous && cp.Source == source && maps.Equal(cp.Members, members)
+}
+
+func (p *proposal) validSelection(reserved []string) bool {
+	if len(p.Paths) == 0 || len(p.Paths) != len(p.Proposed) ||
+		len(p.Before) != len(p.Paths)+len(p.MoveSources) ||
+		!slices.Equal(reserved, p.reviewedPaths()) {
+		return false
+	}
+	if p.Action == "restore" {
+		if len(p.Leases) != 0 || len(p.MoveSources) != 0 {
+			return false
+		}
+	} else if len(p.Leases) != len(p.Before) || p.Session == "" {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, path := range p.Paths {
+		if _, ok := p.Proposed[path]; !ok || seen[path] {
+			return false
+		}
+		seen[path] = true
+	}
+	for path, origins := range p.MoveSources {
+		if len(origins) == 0 || seen[path] {
+			return false
+		}
+		seen[path] = true
+	}
+	for path := range p.Before {
+		if !seen[path] || p.Action == "checkpoint" && p.Leases[path] <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// A pin proves retention. Also verify that the pinned commit and the
+// integration describe the actual reviewed transition.
+func (a *App) verifyJournalObjects(it *intent) error {
+	p := &it.Plan
+	cp := it.Checkpoint
+	if cp != nil {
+		tree, err := a.repo.Tree(cp.Commit)
+		if err != nil || tree != cp.Tree {
+			return conflict("checkpoint journal disagrees with the retained tree")
+		}
+		chain, err := a.repo.FirstParentChain(cp.Previous, cp.Commit)
+		if err != nil || len(chain) != 1 {
+			return conflict("checkpoint journal disagrees with the retained parent")
+		}
+	}
+	switch p.Action {
+	case "checkpoint", "restore":
+		if err := a.repo.Validate(cp.Previous, cp.Commit, p.Proposed); err != nil {
+			return conflict("task changes differ from the operation journal. %v", err)
+		}
+		if err := a.repo.Validate(p.Integration, it.Integration, p.Proposed); err != nil {
+			return conflict("integration changes differ from the operation journal. %v", err)
+		}
+	case "depends":
+		paths, err := a.repo.DiffPaths(p.Integration, it.Integration)
+		if err != nil || len(paths) != 0 {
+			return conflict("dependency journal changes the integration projection")
+		}
+	}
+	return nil
+}

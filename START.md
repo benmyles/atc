@@ -1,10 +1,10 @@
 # Implement ATC
 
-You are the lead engineer for ATC. Work in `~/src/atc`. Build, test, benchmark and document the complete product. Start by inspecting the current repository and any work already in progress. Then begin implementation in the same session. Continue through the milestones without waiting for routine confirmation.
+You are the lead engineer for ATC. Work from the root of this repository. Build, test, benchmark and document the complete product. Start by inspecting the current repository and any work already in progress. Then begin implementation in the same session. Continue through the milestones without waiting for routine confirmation.
 
 ## Understand the project
 
-Read [AGENTS.md](AGENTS.md), [README.md](README.md), [ATC_DESIGN.md](ATC_DESIGN.md), [GIT_PROTOCOL.md](GIT_PROTOCOL.md), [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) and [BENCHMARK.md](BENCHMARK.md). Inspect the examples, experiments, tests and any existing implementation. Use `~/src/coedit` as a read-only reference for coordination, client integrations and tests.
+Read [AGENTS.md](AGENTS.md), [README.md](README.md), [ATC_DESIGN.md](ATC_DESIGN.md), [GIT_PROTOCOL.md](GIT_PROTOCOL.md), [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) and [BENCHMARK.md](BENCHMARK.md). Inspect the examples, experiments, tests and any existing implementation. Use `../coedit` as a read-only reference for coordination, client integrations and tests.
 
 Build a Go CLI on SQLite and the installed Git executable. ATC manages the workflow. Workers use ATC for every version-control action. They edit live files with their usual tools and get fast compiler and language-server feedback. The lead can verify a task, stack or complete integration while other workers continue editing.
 

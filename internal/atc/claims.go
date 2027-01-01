@@ -1,0 +1,1068 @@
+package atc
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/benmyles/atc/internal/gitstore"
+	"github.com/benmyles/atc/internal/runner"
+	"golang.org/x/sys/unix"
+)
+
+const resourcePrefix = "//resource/"
+
+// Review is mandatory for anyone other than the releasing session and
+// whenever the draft has changed since release. Views and admission must
+// agree, without turning one reader's decision into persisted state.
+func (d *Draft) needsReview(se *Session, current gitstore.Entry) bool {
+	// Sessions and claims draw from the same serial. A client can switch
+	// away and back with the same ID, but its new binding postdates any
+	// claim it released during the previous assignment.
+	return d.Review || d.Observed != current || se == nil ||
+		d.Session != se.ID || d.Worker != se.Worker || d.Task != se.Task || d.Generation < se.Generation
+}
+
+func resource(path string) bool { return strings.HasPrefix(path, resourcePrefix) }
+func (a *App) paths(names, resources []string) ([]string, error) {
+	return a.resolvePaths(names, resources, a.repo.Path)
+}
+func (a *App) resolvePaths(names, resources []string, resolve func(string, string) (string, error)) ([]string, error) {
+	out := make([]string, 0, len(names)+len(resources))
+	for _, name := range names {
+		p, e := resolve(a.cwd, name)
+		if e != nil {
+			return nil, bad("%v", e)
+		}
+		out = append(out, p)
+	}
+	for _, r := range resources {
+		if !safeLabel(r) {
+			return nil, bad("invalid resource name")
+		}
+		out = append(out, resourcePrefix+r)
+	}
+	slices.Sort(out)
+	for i := 1; i < len(out); i++ {
+		if out[i] == out[i-1] {
+			return nil, bad("duplicate selection %q", out[i])
+		}
+	}
+	return out, nil
+}
+func expectedGen(o options) (int64, error) {
+	if !o.has("generation") {
+		return 0, nil
+	}
+	n, e := strconv.ParseInt(o.get("generation"), 10, 64)
+	if e != nil || n < 1 {
+		return 0, bad("invalid claim generation")
+	}
+	return n, nil
+}
+func (a *App) editCommand(o options) (M, error) {
+	if err := a.expire(); err != nil {
+		return nil, err
+	}
+	gen, err := expectedGen(o)
+	if err != nil {
+		return nil, err
+	}
+	paths, err := a.paths(o.pos, o.flags["resource"])
+	if err != nil {
+		if o.cmd == "claim" {
+			return nil, bad("%v. Claim individual files, including new paths, before editing. Directory scopes belong on task add --path", err)
+		}
+		return nil, err
+	}
+	// A long-running live tool can outlast a lease, even if the process
+	// is suspended. Its open descriptor protects the named resource until
+	// the command has actually stopped.
+	var guards []*os.File
+	for _, p := range paths {
+		if !resource(p) {
+			continue
+		}
+		l, e := a.resourceLock(p)
+		if e != nil {
+			if exit(e) == coordination && (o.cmd == "claim" || o.cmd == "quick") {
+				return nil, a.waitForResource(p)
+			}
+			return nil, e
+		}
+		defer l.close()
+		guards = append(guards, l.file)
+	}
+	switch o.cmd {
+	case "read":
+		if err = o.count(1, 1); err != nil {
+			return nil, err
+		}
+		return a.readFile(paths[0], true)
+	case "release":
+		return a.release(paths, gen, false)
+	case "renew":
+		return a.renew(paths, gen)
+	case "claim":
+		return a.claim(paths, o.has("review"), gen, "", "")
+	case "quick":
+		if err = o.count(0, 0); err != nil {
+			return nil, err
+		}
+		return a.quick(paths, guards)
+	}
+	return nil, bad("unknown edit command")
+}
+func (a *App) resourceLock(path string) (*lock, error) {
+	l, e := acquire(filepath.Join(a.dir, "resource-"+digest(path)+".lock"), false)
+	if errors.Is(e, unix.EWOULDBLOCK) {
+		return nil, conflict("resource %s is in use", strings.TrimPrefix(path, resourcePrefix))
+	}
+	return l, e
+}
+
+// A quick command also holds a process lock. Subscribe to the worker's
+// release even when that lock stops us before grouped claim admission.
+func (a *App) waitForResource(path string) error {
+	var holder *Claim
+	err := a.tx(func(tx *sql.Tx) error {
+		s, err := a.read(tx)
+		if err != nil {
+			return err
+		}
+		se, err := a.sessionFor(s)
+		if err != nil {
+			return err
+		}
+		holder = s.Claims[path]
+		if holder == nil || holder.Session == se.ID {
+			return nil
+		}
+		return a.subscribe(tx, se, holder)
+	})
+	if err != nil {
+		return err
+	}
+	name := strings.TrimPrefix(path, resourcePrefix)
+	if holder == nil {
+		return conflict("resource %q is changing hands. Retry the complete group", name)
+	}
+	if holder.Worker == a.worker {
+		return conflict("your quick command still holds resource %q. Wait for it to finish", name)
+	}
+	return a.heldError(holder)
+}
+
+func (a *App) subscribe(tx *sql.Tx, se *Session, holder *Claim) error {
+	result, err := tx.Exec("INSERT OR IGNORE INTO waiting VALUES(?,?)", holder.Path, se.Worker)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	return a.record(tx, "waiting", se.Task, holder.Path)
+}
+
+func (a *App) heldError(holder *Claim) error {
+	item := fmt.Sprintf("%q", holder.Path)
+	if holder.Resource {
+		item = fmt.Sprintf("resource %q", strings.TrimPrefix(holder.Path, resourcePrefix))
+	}
+	return conflict("%s held by %s on task %d. Release notice subscribed in atc --as %s inbox", item, holder.Worker, holder.Task, a.worker)
+}
+
+func (s *State) reviewBinding(se *Session, path string) string {
+	d := s.Drafts[path]
+	if d == nil || d.Task != se.Task {
+		return ""
+	}
+	// Path and session ID are already in the observation's primary key.
+	// Reassigning the same task, switching away and back, or releasing
+	// byte-identical content again must invalidate a previous review.
+	return fmt.Sprintf("%d/%d", se.Generation, d.Generation)
+}
+
+// Keep the version actually read separate from the most recent change
+// notification. Older observations are just the embedded entry. A fresh
+// read replaces the stamp and clears the notification history.
+type readerStamp struct {
+	gitstore.Entry
+	Notified *gitstore.Entry `json:"notified,omitempty"`
+}
+
+func observe(tx *sql.Tx, se *Session, path string, entry gitstore.Entry, binding string) error {
+	_, err := tx.Exec(`INSERT INTO observations(session,path,stamp,review) VALUES(?,?,?,?)
+		ON CONFLICT(session,path) DO UPDATE SET stamp=excluded.stamp, review=excluded.review
+		WHERE stamp<>excluded.stamp OR (excluded.review<>'' AND review<>excluded.review)`,
+		se.ID, path, encode(entry), binding)
+	return err
+}
+func (a *App) readFile(path string, include bool) (M, error) {
+	s, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	se, err := a.sessionFor(s)
+	if err != nil {
+		return nil, err
+	}
+	f, err := a.repo.Capture(path)
+	if err != nil {
+		return nil, err
+	}
+	binding := ""
+	if include {
+		binding = s.reviewBinding(se, path)
+	}
+	heldBefore := s.Claims[path]
+	err = a.tx(func(tx *sql.Tx) error {
+		s, e := a.read(tx)
+		if e != nil {
+			return e
+		}
+		actual, e := a.sessionFor(s)
+		if e != nil {
+			return e
+		}
+		if actual.ID != se.ID || actual.Generation != se.Generation || actual.Task != se.Task {
+			return conflict("session changed during read")
+		}
+		if include && binding != s.reviewBinding(actual, path) {
+			return conflict("draft changed during read of %q. Read the current draft again", path)
+		}
+		if heldBefore != nil && heldBefore.Session == se.ID {
+			c := s.Claims[path]
+			if c == nil || c.Session != se.ID || c.Generation != heldBefore.Generation {
+				return conflict("claim changed during read of %q. Read the current file again", path)
+			}
+			if s.rememberDraft(c, f.Entry, false) {
+				if _, e := tx.Exec("UPDATE workspace SET state=? WHERE id=1", encode(s)); e != nil {
+					return e
+				}
+			}
+		}
+		return observe(tx, se, path, f.Entry, binding)
+	})
+	if err != nil {
+		return nil, err
+	}
+	m := M{"entry": f.Entry, "path": path, "absent": f.OID == ""}
+	if include {
+		if a.json && !utf8.Valid(f.Data) {
+			m["content_base64"] = f.Data
+		} else {
+			m["content"] = string(f.Data)
+			m["_text"] = m["content"]
+		}
+		if f.OID == "" {
+			m["_notice"] = fmt.Sprintf("ATC recorded %q as absent.\n", path)
+		}
+	}
+	return m, nil
+}
+func collides(p, q string) bool {
+	if resource(p) || resource(q) {
+		return p == q
+	}
+	return p == q || strings.HasPrefix(p, q+"/") || strings.HasPrefix(q, p+"/")
+}
+func held(s *State, path string) *Claim {
+	if c := s.Claims[path]; c != nil {
+		return c
+	}
+	for q, c := range s.Claims {
+		if collides(path, q) {
+			return c
+		}
+	}
+	return nil
+}
+func (a *App) claim(paths []string, review bool, gen int64, token, call string) (M, error) {
+	if len(paths) == 0 {
+		return nil, bad("claim at least one file or named resource")
+	}
+	if err := a.expire(); err != nil {
+		return nil, err
+	}
+	before, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	se, err := a.sessionFor(before)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for i, p := range paths {
+		for _, q := range paths[:i] {
+			if collides(p, q) {
+				return nil, bad("overlapping path group %q and %q", p, q)
+			}
+		}
+		if !resource(p) {
+			files = append(files, p)
+		}
+	}
+	var entries map[string]gitstore.Entry
+	captured := map[string]gitstore.Entry{}
+	versions := map[string]string{}
+	if len(files) > 0 {
+		if err = a.checkBase(before); err != nil {
+			return nil, err
+		}
+		if err = a.repo.CheckPaths(files); err != nil {
+			return nil, conflict("%v", err)
+		}
+		if err = a.repo.CheckIndex(before.Project.Base, files); err != nil {
+			return nil, conflict("%v", err)
+		}
+		entries, err = a.repo.Entries(before.Integration, files)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range files {
+			f, e := a.repo.Capture(p)
+			if e != nil {
+				return nil, e
+			}
+			captured[p] = f.Entry
+			versions[p] = f.Identity
+		}
+		fault("claim-before-transaction")
+	}
+	var busy error
+	var lease int
+	var acquired []*Claim
+	err = a.changeChecked(func(tx *sql.Tx, s *State) error {
+		actual, err := a.sessionFor(s)
+		if err != nil {
+			return err
+		}
+		if actual.ID != se.ID || actual.Generation != se.Generation || actual.Task != se.Task || s.Generation != before.Generation || s.Project.Index != before.Project.Index {
+			return conflict("session or integration changed; retry the complete group")
+		}
+		if b := s.blocker(s.Tasks[se.Task]); b != "" {
+			return conflict("%s", b)
+		}
+		for _, p := range paths {
+			for _, r := range s.Reserved {
+				if collides(p, r) {
+					return conflict("%q is reserved for operation %s", p, s.Pending)
+				}
+			}
+		}
+		lease = s.Project.Lease
+		if token != "" {
+			if call == "" {
+				// Without a correlation ID an event cannot be distinguished
+				// from an old callback. Require explicit prior shell claims.
+				if acquired, err = a.owned(s, paths, 0); err != nil {
+					return conflict("claim paths explicitly before using an uncorrelated tool")
+				}
+				return nil
+			}
+			var seen int
+			if err = tx.QueryRow("SELECT count(*) FROM hooks WHERE token=? AND call_id=?", token, call).Scan(&seen); err != nil {
+				return err
+			}
+			if seen != 0 {
+				return conflict("replayed tool call; start a fresh edit")
+			}
+		}
+		for _, p := range paths {
+			c := held(s, p)
+			if c != nil && (c.Session != se.ID || c.Path != p) {
+				if c.Session == se.ID {
+					return conflict("%q overlaps your existing file claim %q. Resolve and release that claim before switching paths", p, c.Path)
+				}
+				busy = a.heldError(c)
+				return a.subscribe(tx, se, c)
+			}
+			if gen != 0 && (c == nil || c.Generation != gen) {
+				return conflict("stale claim generation for %q", p)
+			}
+			// A stale preflight must not pick up the next lease for a path.
+			old := before.Claims[p]
+			if (old == nil) != (c == nil) || c != nil && (old.Generation != c.Generation || c.Expires <= now()) {
+				return conflict("claim changed during acquisition of %q", p)
+			}
+			if c != nil || resource(p) {
+				continue
+			}
+			for q := range s.Project.Preexisting {
+				if collides(p, q) {
+					return conflict("protected pre-existing change at %q. Preserve it and tell the lead. Choose a disjoint file until the change is resolved and the lead reviews reconciliation", q)
+				}
+			}
+			var stamp, binding string
+			err = tx.QueryRow("SELECT stamp, review FROM observations WHERE session=? AND path=?", se.ID, p).Scan(&stamp, &binding)
+			if err != nil && err != sql.ErrNoRows {
+				return err
+			}
+			if stamp != "" {
+				var read readerStamp
+				if err = json.Unmarshal([]byte(stamp), &read); err != nil {
+					return err
+				}
+				if read.Entry != captured[p] {
+					return conflict("stale read of %q. Use atc --as %s read FILE, review the current contents and retry the entire claim group before editing", p, a.worker)
+				}
+			}
+			for q := range s.Drafts {
+				if p != q && collides(p, q) {
+					return conflict("%q overlaps draft %q", p, q)
+				}
+			}
+			if d := s.Drafts[p]; d != nil {
+				if d.Task != se.Task {
+					return conflict("%q is a draft of task %d; arrange handoff or wait for a checkpoint", p, d.Task)
+				}
+				if d.Baseline != entries[p] {
+					return conflict("draft baseline for %q changed; review task history", p)
+				}
+				if e := s.checkMoveClaim(d, captured); e != nil {
+					return e
+				}
+				if d.needsReview(actual, captured[p]) && (!review || binding == "" || binding != s.reviewBinding(actual, p)) {
+					return conflict("%q needs review. Run atc --as %s read FILE for each draft, inspect the current bytes, then use atc --as %s claim --review FILE... for the group", p, a.worker, a.worker)
+				}
+			} else if entries[p] != captured[p] {
+				return conflict("unclaimed change at %q. Preserve the external edit and tell the lead. Claim a disjoint file before editing", p)
+			}
+		}
+		resume, err := s.reviewMoveGroups(captured)
+		if err != nil {
+			return err
+		}
+		group := s.serial()
+		at := now()
+		until := at + int64(lease)*1000
+		for _, p := range paths {
+			c := s.Claims[p]
+			if c == nil {
+				c = &Claim{Path: p, Session: se.ID, Worker: a.worker, Task: se.Task, Generation: group, Baseline: entries[p], Resource: resource(p)}
+				s.Claims[p] = c
+				if draft := s.Drafts[p]; draft != nil {
+					if proof := draft.Copy; proof != nil && proof.OID == draft.Observed.OID && (draft.Move != nil || captured[p] == draft.Observed) {
+						c.Copy = proof
+					}
+					if review && captured[p] == draft.Observed && draft.Observed.OID != "" {
+						entry := draft.Observed
+						c.ReviewedDraft = &entry
+					}
+					for _, origin := range resume[p] {
+						s.transferOrigin(c, origin)
+					}
+					s.reclaimMove(c, draft, captured)
+					previous := &Claim{Path: p, Task: draft.Task, Session: draft.Session, Generation: draft.Generation, Baseline: draft.Baseline}
+					// When the explicitly reviewed destination changed, its
+					// prior bytes already belong to this very source. Rebind
+					// that exact observation with the pair and retire it on save.
+					if m := c.Move; m != nil && m.To == p && m.Origin.OID == draft.Observed.OID {
+						s.rememberDraft(c, draft.Observed, true)
+					} else {
+						s.rememberDraft(previous, draft.Observed, false)
+					}
+					// A changed draft already required a fresh read and
+					// explicit review of this task's exact current bytes.
+					// They can be an earlier version at the very same path.
+					s.rememberDraft(c, captured[p], review || captured[p] == draft.Observed)
+				}
+				delete(s.Drafts, p)
+			} else {
+				s.rememberDraft(c, captured[p], false)
+			}
+			s.extendClaim(c, at, until)
+			acquired = append(acquired, c)
+			if _, err = tx.Exec("DELETE FROM waiting WHERE worker=? AND path=?", a.worker, p); err != nil {
+				return err
+			}
+			if token != "" && call != "" {
+				if _, err = tx.Exec("INSERT INTO hooks VALUES(?,?,?,?)", token, call, p, c.Generation); err != nil {
+					return err
+				}
+			}
+		}
+		actual.Heartbeat = now()
+		s.Tasks[se.Task].Done = false
+		s.Epoch++
+		return a.record(tx, "claim", se.Task, strings.Join(paths, ", "))
+	}, func() error {
+		if busy != nil {
+			return nil
+		}
+		for _, path := range files {
+			if e := a.repo.CheckFileVersion(path, versions[path]); e != nil {
+				return conflict("claim refused. %v. Read the files again and retry the complete group", e)
+			}
+		}
+		return checkLeases(acquired)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if busy != nil {
+		return nil, busy
+	}
+	hint := fmt.Sprintf("Lease %ds. For long edits run atc --as %s renew before expiry.", lease, a.worker)
+	m := M{"claims": acquired, "generation": acquired[0].Generation, "session": se.ID,
+		"lease_seconds": lease, "guidance": hint,
+		"_text": fmt.Sprintf("Claimed %s for task %d\n%s\n", display(strings.Join(paths, ", ")), se.Task, hint)}
+	for _, c := range acquired {
+		if c.Generation != acquired[0].Generation {
+			delete(m, "generation")
+			break
+		}
+	}
+	return m, nil
+}
+
+// Keep the original claim objects through the transaction even after
+// removing them from the candidate state. A lease can expire while
+// preparing the records or checking the rest of the group.
+func checkLeases(claims []*Claim) error {
+	at := now()
+	for _, c := range claims {
+		if c.Expires <= at {
+			return conflict("claim expired on %q. Inspect status and review the draft before retrying", c.Path)
+		}
+	}
+	return nil
+}
+
+func (a *App) owned(s *State, paths []string, gen int64) ([]*Claim, error) {
+	se, err := a.sessionFor(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		for p, c := range s.Claims {
+			if c.Session == se.ID && (gen == 0 || gen == c.Generation) {
+				paths = append(paths, p)
+			}
+		}
+		slices.Sort(paths)
+	}
+	var selected []*Claim
+	for _, p := range paths {
+		c := s.Claims[p]
+		if c == nil && gen == 0 && !resource(p) {
+			if d := s.Drafts[p]; d != nil {
+				if d.Task != se.Task || d.Worker != a.worker {
+					return nil, conflict("%q is a draft of task %d assigned to %s. Coordinate with atc --as %s task note %d TEXT --to %s before changing it", p, d.Task, d.Worker, a.worker, d.Task, d.Worker)
+				}
+				return nil, conflict("no matching active claim for %q. This is a draft of task %d. Inspect it with atc --as %s read FILE and reclaim with atc --as %s claim --review FILE... before editing or checkpointing", p, d.Task, a.worker, a.worker)
+			}
+			return nil, conflict("no matching active claim for %q. Checkpoint releases included files automatically. Use atc --as %s status --mine to see remaining claims", p, a.worker)
+		}
+		if c == nil || c.Session != se.ID || c.Task != se.Task || gen != 0 && gen != c.Generation || c.Expires <= now() {
+			return nil, conflict("no matching active claim for %q", p)
+		}
+		selected = append(selected, c)
+	}
+	if gen != 0 && len(selected) == 0 {
+		return nil, conflict("no active claims in generation %d", gen)
+	}
+	return selected, nil
+}
+func (a *App) renew(paths []string, gen int64) (M, error) {
+	var updated []*Claim
+	var lease int
+	err := a.change(func(tx *sql.Tx, s *State) error {
+		cs, err := a.owned(s, paths, gen)
+		if err != nil {
+			return err
+		}
+		if len(cs) == 0 {
+			return conflict("no claims to renew. Check atc --as %s status --mine for drafts or files released by a checkpoint", a.worker)
+		}
+		se := s.Sessions[a.worker]
+		se.Heartbeat = now()
+		lease = s.Project.Lease
+		until := se.Heartbeat + int64(lease)*1000
+		updated = cs
+		for _, c := range cs {
+			if peer := s.extendClaim(c, se.Heartbeat, until); peer != nil && !slices.Contains(cs, peer) {
+				updated = append(updated, peer)
+			}
+		}
+		return a.record(tx, "renew", se.Task, "lease renewed")
+	})
+	if err != nil {
+		return nil, err
+	}
+	message := fmt.Sprintf("Renewed %d claims for %ds.\n", len(updated), lease)
+	if len(updated) == 1 {
+		message = fmt.Sprintf("Renewed 1 claim for %ds.\n", lease)
+	}
+	return M{"claims": updated, "lease_seconds": lease, "_text": message}, nil
+}
+
+func (a *App) expire() error {
+	s, err := a.load()
+	if err != nil {
+		return err
+	}
+	var expired []*Claim
+	at := now()
+	for _, c := range s.Claims {
+		if c.Expires <= at {
+			if c.Resource {
+				l, e := a.resourceLock(c.Path)
+				if exit(e) == coordination {
+					continue
+				}
+				if e != nil {
+					return e
+				}
+				defer l.close()
+			}
+			expired = append(expired, c)
+		}
+	}
+	if len(expired) == 0 {
+		return nil
+	}
+	_, err = a.finish(s, expired, "expired", nil)
+	return err
+}
+func (a *App) release(paths []string, gen int64, stop bool) (M, error) {
+	s, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	if stop {
+		se, e := a.sessionFor(s)
+		if e != nil {
+			return nil, e
+		}
+		var all []*Claim
+		for _, c := range s.Claims {
+			if c.Session == se.ID {
+				// Keep a running quick command visible to final verification.
+				// Stop bypasses editCommand's explicit resource locks.
+				if c.Resource {
+					l, e := a.resourceLock(c.Path)
+					if exit(e) == coordination {
+						return nil, conflict("resource %q is busy. Let quick finish before stopping this session", strings.TrimPrefix(c.Path, resourcePrefix))
+					}
+					if e != nil {
+						return nil, e
+					}
+					defer l.close()
+				}
+				all = append(all, c)
+			}
+		}
+		return a.finish(s, all, "stopped", se)
+	}
+	cs, err := a.owned(s, paths, gen)
+	if err != nil {
+		return nil, err
+	}
+	if len(paths) == 0 {
+		// A concurrent quick invocation owns its auto-acquired resource
+		// until its child exits. Release only ordinary manual reservations.
+		selected := cs[:0]
+		for _, c := range cs {
+			if c.Resource {
+				l, e := a.resourceLock(c.Path)
+				if exit(e) == coordination {
+					if gen != 0 {
+						return nil, e
+					}
+					continue
+				}
+				if e != nil {
+					return nil, e
+				}
+				defer l.close()
+			}
+			selected = append(selected, c)
+		}
+		cs = selected
+	}
+	return a.finish(s, cs, "released", s.Sessions[a.worker])
+}
+func (a *App) finish(before *State, cs []*Claim, reason string, session *Session) (M, error) {
+	observed := map[string]gitstore.Entry{}
+	versions := map[string]string{}
+	unclear := map[string]bool{}
+	scope := cs
+	if reason == "released" {
+		scope = before.releaseScope(cs)
+	} else if reason == "expired" {
+		scope = before.expiryScope(cs)
+	}
+	for _, c := range scope {
+		if !c.Resource {
+			f, err := a.repo.Capture(c.Path)
+			if err != nil {
+				unclear[c.Path] = true
+			} else {
+				observed[c.Path] = f.Entry
+				versions[c.Path] = f.Identity
+			}
+		}
+	}
+	var drafts []*Draft
+	released := []string{}
+	var voluntary []*Claim
+	fault("release-before-transaction")
+	err := a.changeChecked(func(tx *sql.Tx, s *State) error {
+		if session != nil {
+			se, err := a.sessionFor(s)
+			if err != nil || se.ID != session.ID || se.Generation != session.Generation || se.Task != session.Task {
+				return conflict("stale worker session")
+			}
+		}
+		moves, sourcesAtBaseline := s.releasedMoves(scope, observed)
+		at := now()
+		if reason != "released" {
+			ending := map[string]bool{}
+			for _, prior := range cs {
+				if c := s.Claims[prior.Path]; c != nil && c.Generation == prior.Generation && c.Session == prior.Session && (reason == "stopped" || c.Expires <= at) {
+					ending[c.Path] = true
+				}
+			}
+			s.groupInterruptedMoves(scope, observed, moves, sourcesAtBaseline, ending)
+			// A still-active file was inspected only for a possible move.
+			// Include its version in the transaction only if it joined one.
+			for path := range versions {
+				c := s.Claims[path]
+				if !ending[path] && (c == nil || c.MoveGroup == 0) {
+					delete(versions, path)
+				}
+			}
+		}
+		if reason == "released" {
+			if err := s.checkMoveRelease(cs, moves); err != nil {
+				return err
+			}
+			// The wider scope detects an omitted half. Once that check
+			// passes, an explicitly selected pair can distinguish its
+			// destination from an identical edit the worker kept.
+			if len(cs) < len(scope) {
+				moves, _ = s.releasedMoves(cs, observed)
+				s.observeReleasedCopies(cs, scope, observed, moves)
+			}
+			for _, c := range cs {
+				if len(sourcesAtBaseline[c.Path]) != 0 && moves[c.Path] == nil {
+					return conflict("ambiguous draft move from %q. Claims retained. Review the matching edits and release one pair with atc --as %s release -- SOURCE DESTINATION", c.Path, a.worker)
+				}
+			}
+		}
+		for _, prior := range cs {
+			p := prior.Path
+			c := s.Claims[p]
+			if c == nil || c.Generation != prior.Generation || c.Session != prior.Session {
+				if reason == "expired" {
+					delete(versions, p)
+					continue
+				}
+				return conflict("claim changed on %q", p)
+			}
+			if reason == "expired" && c.Expires > at {
+				delete(versions, p)
+				continue
+			}
+			if reason == "released" {
+				voluntary = append(voluntary, c)
+			}
+			if !c.Resource && (unclear[p] || c.Baseline != observed[p] || moves[p] != nil || c.MoveGroup != 0) {
+				d := &Draft{Path: p, Session: c.Session, Task: c.Task, Worker: c.Worker, Generation: c.Generation,
+					Baseline: c.Baseline, Observed: observed[p], Review: reason != "released" || unclear[p] || moves[p] != nil || c.MoveGroup != 0, Reason: reason, Move: moves[p], moveReview: c.moveReview}
+				s.Drafts[p] = d
+				drafts = append(drafts, d)
+				if d.Review {
+					if err := a.event(tx, "review", c.Task, "Inspect draft "+p+" after "+reason, c.Worker); err != nil {
+						return err
+					}
+				}
+			}
+			if err := a.free(tx, s, c, observed[p], reason); err != nil {
+				return err
+			}
+			released = append(released, p)
+		}
+		if reason == "stopped" {
+			for _, c := range s.Claims {
+				if c.Session == session.ID {
+					return conflict("new claims appeared during stop; inspect status")
+				}
+			}
+			delete(s.Sessions, a.worker)
+		}
+		return nil
+	}, func() error {
+		for _, c := range scope {
+			version, ok := versions[c.Path]
+			if !ok {
+				continue
+			}
+			if e := a.repo.CheckFileVersion(c.Path, version); e != nil {
+				return conflict("claims retained. %v. Inspect the current edits before retrying release or stop", e)
+			}
+		}
+		return checkLeases(voluntary)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return M{"released": released, "drafts": drafts, "_text": fmt.Sprintf("Released %d claims, retained %d drafts\n", len(released), len(drafts))}, nil
+}
+func (a *App) free(tx *sql.Tx, s *State, c *Claim, entry gitstore.Entry, reason string) error {
+	p := c.Path
+	if !c.Resource {
+		if reason == "expired" || reason == "stopped" {
+			if _, err := tx.Exec("DELETE FROM observations WHERE session=? AND path=?", c.Session, p); err != nil {
+				return err
+			}
+		} else if err := observe(tx, &Session{ID: c.Session}, p, entry, ""); err != nil {
+			return err
+		}
+		if err := a.notifyReaders(tx, s, p, entry, c.Session); err != nil {
+			return err
+		}
+	}
+	detail := p + " released"
+	if d := s.Drafts[p]; d != nil {
+		detail += fmt.Sprintf(". Task %d still has a draft. Inspect atc explain %d before claiming", d.Task, d.Task)
+	}
+	if _, err := tx.Exec("INSERT INTO events(at,worker,action,task,detail,recipient) SELECT ?,?,'available',?,?,worker FROM waiting WHERE path=?", now(), c.Worker, c.Task, detail, p); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM waiting WHERE path=?", p); err != nil {
+		return err
+	}
+	// Keep old hook tokens as tombstones. A repeated pre/post pair must
+	// never attach a previously used call ID to a later lease.
+	delete(s.Claims, p)
+	s.Epoch++
+	return a.record(tx, reason, c.Task, p)
+}
+
+// A checkpoint updates its claimant's own observation. A restore replaces
+// live bytes for everyone and must notify the previous author as well.
+func (a *App) notifyReaders(tx *sql.Tx, s *State, path string, entry gitstore.Entry, except string) error {
+	current := encode(entry)
+	for _, se := range s.Sessions {
+		if se.ID == except {
+			continue
+		}
+		var stamp string
+		err := tx.QueryRow("SELECT stamp FROM observations WHERE session=? AND path=?", se.ID, path).Scan(&stamp)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if stamp == current {
+			continue
+		}
+		var read readerStamp
+		if err = json.Unmarshal([]byte(stamp), &read); err != nil {
+			return err
+		}
+		if read.Notified != nil && *read.Notified == entry {
+			continue
+		}
+		if read.Entry != entry {
+			if err = a.event(tx, "stale-read", se.Task, path+" changed. Read it again before claiming.", se.Worker); err != nil {
+				return err
+			}
+			read.Notified = &entry
+		} else {
+			read.Notified = nil
+		}
+		if _, err = tx.Exec("UPDATE observations SET stamp=? WHERE session=? AND path=?", encode(read), se.ID, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const quickOutputLimit = 4 << 20
+
+type capped struct {
+	buffer  bytes.Buffer
+	omitted int64
+}
+
+func (b *capped) String() string { return b.buffer.String() }
+
+func (b *capped) Write(p []byte) (int, error) {
+	keep := min(len(p), quickOutputLimit-b.buffer.Len())
+	b.buffer.Write(p[:keep])
+	b.omitted += int64(len(p) - keep)
+	return len(p), nil
+}
+
+// Diagnostic paths are hints. Accept delimited filenames and common
+// compiler locations, without matching the suffix of another path or
+// combining unrelated text from the two output streams.
+func mentionsPath(text, name string) bool {
+	if name == "" {
+		return false
+	}
+	for at := 0; at < len(text); {
+		i := strings.Index(text[at:], name)
+		if i < 0 {
+			return false
+		}
+		i += at
+		end := i + len(name)
+		if (i == 0 || strings.IndexByte(" \t\n\r\"'`([{<:=", text[i-1]) >= 0) &&
+			(end == len(text) || strings.IndexByte(" \t\n\r\"'`:(),;[]}>", text[end]) >= 0) {
+			return true
+		}
+		at = i + 1
+	}
+	return false
+}
+
+func quickMentions(root, cwd, path, stdout, stderr string) bool {
+	abs := filepath.Join(root, path)
+	relative, err := filepath.Rel(filepath.Join(root, cwd), abs)
+	if err != nil {
+		return false
+	}
+	names := []string{path, "./" + path, abs}
+	if relative != path {
+		names = append(names, relative, "./"+relative)
+	}
+	for _, name := range names {
+		if mentionsPath(stdout, name) || mentionsPath(stderr, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) quick(resources []string, guards []*os.File) (m M, err error) {
+	s, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := a.policy(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(cfg.Quick.Command) == 0 {
+		return nil, missing("no quick command configured")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if len(resources) > 0 {
+		// An unavailable live command must not acquire a lease and
+		// invalidate a final receipt without actually starting.
+		if err := runner.CheckQuick(a.repo.Root, cfg); err != nil {
+			return nil, missing("quick: %v", err)
+		}
+		for _, p := range resources {
+			if c := s.Claims[p]; c != nil && c.Worker == a.worker {
+				return nil, conflict("%s already held; run quick without re-acquiring it", p)
+			}
+		}
+		reply, e := a.claim(resources, false, 0, "", "")
+		if e != nil {
+			return nil, e
+		}
+		gen := reply["generation"].(int64)
+		done := make(chan error, 1)
+		go func() {
+			ticker := time.NewTicker(time.Duration(s.Project.Lease) * time.Second / 3)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					done <- nil
+					return
+				case <-ticker.C:
+					if _, e := a.renew(resources, gen); e != nil {
+						done <- e
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+		defer func() {
+			cancel()
+			if e := <-done; e != nil {
+				err = e
+			}
+			if _, e := a.release(resources, gen, false); e != nil && err == nil {
+				err = e
+			}
+		}()
+	}
+	var out, stderr capped
+	startedAt := now()
+	err = runner.Quick(ctx, a.repo.Root, cfg, &out, &stderr, guards...)
+	stdoutText, stderrText := out.String(), stderr.String()
+	diag := stdoutText + stderrText
+	m = M{"verified": false, "_text": diag}
+	m.putText("stdout", stdoutText)
+	m.putText("stderr", stderrText)
+	if out.omitted != 0 || stderr.omitted != 0 {
+		m["truncated"] = true
+		m["stdout_omitted_bytes"], m["stderr_omitted_bytes"] = out.omitted, stderr.omitted
+		m["_notice"] = fmt.Sprintf("ATC truncated quick output. Omitted %d bytes from stdout and %d bytes from stderr.\n", out.omitted, stderr.omitted)
+	}
+	if err != nil {
+		var ce *runner.CommandError
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			m["timed_out"] = true
+			err = failure(assertion, "quick command timed out. Check the command and [quick] timeout_seconds in atc.toml")
+		case errors.As(err, &ce):
+			m["exit_code"] = ce.ExitCode
+			err = failure(assertion, "%v", err)
+		default:
+			err = missing("quick: %v", err)
+		}
+		owners := map[string]string{}
+		others := map[string]bool{}
+		for p, c := range s.Claims {
+			if c.Resource || c.Expires <= startedAt {
+				continue
+			}
+			if c.Worker != a.worker {
+				others[c.Worker] = true
+			}
+			if quickMentions(a.repo.Root, cfg.Quick.Cwd, p, stdoutText, stderrText) {
+				owners[p] = c.Worker
+			}
+		}
+		if len(owners) > 0 {
+			m["owners"] = owners
+			diag += "\nActive claims  " + encode(owners) + "\n"
+		}
+		if len(others) > 0 {
+			var workers []string
+			for w := range others {
+				workers = append(workers, w)
+			}
+			slices.Sort(workers)
+			guidance := "Quick uses the shared checkout. Other workers held file claims at launch (" + strings.Join(workers, ", ") + "). Inspect atc status and coordinate with the owners."
+			m["guidance"] = guidance
+			diag += "\n" + guidance + "\n"
+		}
+		m["_text"] = diag
+	}
+	return m, err
+}

@@ -1,0 +1,11 @@
+[quick]
+command = ["jato", "dev", "test", "--workspace", "--offline", "--locked"]
+env = ["CARGO_BUILD_JOBS", "JATO_CACHE_DIR", "JATO_SUBVOLUME", "JATO_LOG"]
+
+[checks.all]
+command = ["jato", "cargo", "test", "--workspace", "--offline", "--locked", "--", "--nocapture"]
+env = ["CARGO_BUILD_JOBS", "JATO_CACHE_DIR", "JATO_SUBVOLUME", "JATO_LOG"]
+caches = ["target"]
+
+[runner]
+tools = ["cargo", "rustc"]

@@ -1,0 +1,608 @@
+package delivery
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/benmyles/atc/internal/gitstore"
+	"golang.org/x/sys/unix"
+)
+
+// Step is one reviewable task, possibly made of several private checkpoints.
+// The caller selects its exact pinned tip and supplies a public commit message.
+type Step struct {
+	Task    int    `json:"task"`
+	Tip     string `json:"tip"`
+	Message string `json:"message"`
+}
+
+type ExportSpec struct {
+	Root        string `json:"root"`
+	Store       string `json:"store"`
+	Base        string `json:"base"`
+	Destination string `json:"destination"`
+	Branch      string `json:"branch"`
+	Steps       []Step `json:"steps"`
+}
+
+type Change struct {
+	Task  int      `json:"task"`
+	Tree  string   `json:"tree"`
+	Paths []string `json:"paths"`
+}
+
+type ExportPlan struct {
+	ExportSpec
+	ID             string   `json:"id"`
+	RootIdentity   string   `json:"root_identity"`
+	HeadRef        string   `json:"head_ref"`
+	Index          string   `json:"index"`
+	Format         string   `json:"format"`
+	ParentIdentity string   `json:"parent_identity"`
+	StoreIdentity  string   `json:"store_identity"`
+	Policy         Policy   `json:"policy"`
+	Changes        []Change `json:"changes"`
+}
+
+// Exported identifies only the ordinary worktree and its ordinary commits.
+// It must come from the coordinator's committed export journal.
+type Exported struct {
+	PlanID        string   `json:"plan_id"`
+	Root          string   `json:"root"`
+	RootIdentity  string   `json:"root_identity"`
+	StoreIdentity string   `json:"store_identity"`
+	Destination   string   `json:"destination"`
+	Identity      string   `json:"identity"`
+	HeadRef       string   `json:"head_ref"`
+	Branch        string   `json:"branch"`
+	Base          string   `json:"base"`
+	Commit        string   `json:"commit"`
+	Tree          string   `json:"tree"`
+	Commits       []string `json:"commits"`
+}
+
+// ErrExportUncertain means the local branch may exist. Retain the intent for
+// inspection even when Git reported an error, just as for remote publication.
+var ErrExportUncertain = errors.New("local export requires reconciliation, do not retry")
+
+func directoryKey(path string) (string, error) {
+	if real, err := filepath.EvalSymlinks(path); err != nil || !filepath.IsAbs(path) || real != path {
+		return "", errors.New("expected a canonical absolute directory without symlink aliases")
+	}
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW,
+		unix.STATX_TYPE|unix.STATX_INO|unix.STATX_BTIME, &st); err != nil {
+		return "", err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return "", errors.New("expected a directory")
+	}
+	return fingerprint([]any{path, st.Dev_major, st.Dev_minor, st.Ino, st.Btime.Sec, st.Btime.Nsec}), nil
+}
+
+func destination(r *gitstore.Repo, path string) (string, error) {
+	if !filepath.IsAbs(path) || !utf8.ValidString(path) || strings.ContainsAny(path, "\r\n") ||
+		filepath.Clean(path) != path {
+		return "", errors.New("supply an absolute clean export destination")
+	}
+	for _, root := range []string{r.Root, r.GitDir, r.CommonDir, r.Store} {
+		if rel, err := filepath.Rel(root, path); err != nil || filepath.IsLocal(rel) {
+			return "", errors.New("choose a separate export destination outside the checkout and Git stores")
+		}
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("export destination must not already exist")
+	}
+	parent := filepath.Dir(path)
+	for dir := parent; ; dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) ||
+			strings.EqualFold(filepath.Base(dir), ".git") {
+			return "", errors.New("cannot nest an export in another checkout")
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	return directoryKey(parent)
+}
+
+func liveProject(root, identity, base, headRef string) (*gitstore.Repo, error) {
+	r, err := gitstore.Discover(root)
+	if err != nil {
+		return nil, err
+	}
+	if r.Root != root || r.Identity != identity {
+		return nil, errors.New("live checkout identity changed")
+	}
+	head, err := r.Head()
+	if err != nil || head != base {
+		return nil, errors.New("live base changed or became unavailable")
+	}
+	ref, err := git(root).head()
+	if err != nil || ref != headRef {
+		return nil, errors.New("live branch changed or became unavailable")
+	}
+	return r, nil
+}
+
+func (p ExportPlan) checkBase() error {
+	r, err := liveProject(p.Root, p.RootIdentity, p.Base, p.HeadRef)
+	if err != nil {
+		return err
+	}
+	if index, err := r.IndexDigest(); err != nil || index != p.Index {
+		return errors.New("live index entries changed or became unavailable")
+	}
+	return git(r.Root).unchanged(p.Policy)
+}
+
+// PreviewExport is read-only. No worktree, temporary index or mutable Git ref
+// is created until Export recomputes the plan and checks its approval.
+func PreviewExport(spec ExportSpec) (ExportPlan, error) {
+	var p ExportPlan
+	if len(spec.Steps) == 0 {
+		return p, errors.New("select at least one checkpointed task")
+	}
+	r, err := gitstore.Discover(spec.Root)
+	if err != nil {
+		return p, err
+	}
+	p.StoreIdentity, err = directoryKey(spec.Store)
+	if err != nil {
+		return p, fmt.Errorf("private Git store: %w", err)
+	}
+	r.Store = spec.Store
+	p.ExportSpec, p.RootIdentity, p.Format = spec, r.Identity, r.Format
+	p.ParentIdentity, err = destination(r, p.Destination)
+	if err != nil {
+		return p, err
+	}
+	g := git(r.Root)
+	if err := g.branch(p.Branch); err != nil {
+		return p, err
+	}
+	// --exists also detects a dangling symbolic ref. A missing target is no
+	// reason to write through an alias to another branch.
+	_, err = g.read("show-ref", "--exists", "refs/heads/"+p.Branch)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		return p, errors.New("review branch already exists or is not accessible")
+	}
+	p.HeadRef, err = g.head()
+	if err != nil {
+		return p, err
+	}
+	if !strings.HasPrefix(p.HeadRef, "refs/heads/") && p.HeadRef != "HEAD" {
+		return p, errors.New("unsupported live HEAD")
+	}
+	p.Index, err = r.IndexDigest()
+	if err != nil {
+		return p, err
+	}
+	p.Policy, err = g.policy()
+	if err != nil {
+		return p, err
+	}
+	if err := r.Verify(p.Base); err != nil {
+		return p, err
+	}
+	previous := p.Base
+	seen := make(map[int]bool)
+	for _, step := range p.Steps {
+		if step.Task <= 0 || seen[step.Task] || strings.TrimSpace(step.Message) == "" ||
+			len(step.Message) > 64<<10 || strings.IndexByte(step.Message, 0) >= 0 || !utf8.ValidString(step.Message) {
+			return p, errors.New("supply distinct tasks and a public message for each")
+		}
+		seen[step.Task] = true
+		if err := r.Verify(step.Tip); err != nil {
+			return p, fmt.Errorf("task %d: %w", step.Task, err)
+		}
+		chain, err := r.FirstParentChain(previous, step.Tip)
+		if err != nil || len(chain) == 0 {
+			return p, errors.New("export requires an ordered linear task stack with current parents")
+		}
+		tree, err := r.Tree(step.Tip)
+		if err != nil {
+			return p, err
+		}
+		paths, err := r.DiffPaths(previous, step.Tip)
+		if err != nil {
+			return p, err
+		}
+		if len(paths) == 0 {
+			return p, fmt.Errorf("task %d has no net change to export", step.Task)
+		}
+		p.Changes = append(p.Changes, Change{Task: step.Task, Tree: tree, Paths: paths})
+		previous = step.Tip
+	}
+	if err := g.relativeHooks(r, p.Base, p.Steps); err != nil {
+		return p, err
+	}
+	if err := p.checkBase(); err != nil {
+		return p, err
+	}
+	p.ID = fingerprint(p)
+	return p, nil
+}
+
+// Only reviewed file blobs cross the boundary. In particular we never fetch a
+// private commit or expose a reference to private history in the human repo.
+func stage(private, work *gitstore.Repo, parent string, step Step, change Change) error {
+	entries, err := private.Entries(step.Tip, change.Paths)
+	if err != nil {
+		return err
+	}
+	var total int
+	selection := make(map[string]gitstore.Captured, len(change.Paths))
+	for _, path := range change.Paths {
+		entry := entries[path]
+		c := gitstore.Captured{Entry: entry}
+		if entry.OID != "" {
+			if entry.Mode != "100644" && entry.Mode != "100755" {
+				return fmt.Errorf("unsupported export entry at %q", path)
+			}
+			c.Data, err = private.Blob(entry.OID)
+			if err != nil {
+				return err
+			}
+			total += len(c.Data)
+			if total > 128<<20 {
+				return errors.New("one export step exceeds 128 MiB of file contents")
+			}
+		}
+		selection[path] = c
+	}
+	ordinary := gitstore.Repo{Store: work.GitDir, Format: work.Format}
+	tree, err := ordinary.WriteTree(parent, selection)
+	if err != nil {
+		return err
+	}
+	if tree != change.Tree {
+		return errors.New("reconstructed Git tree differs from the approved task")
+	}
+	g := git(work.Root)
+	if _, err = g.read("read-tree", "-m", "-u", parent, tree); err != nil {
+		return fmt.Errorf("stage approved tree in new checkout: %w", err)
+	}
+	if index, err := g.read("write-tree"); err != nil || index != tree {
+		return errors.New("staged tree differs from the approved task")
+	}
+	return projection(work, tree)
+}
+
+// Do not rely on status alone. In particular core.fileMode or racy stat
+// entries can conceal an edit made by a hook. Inspect tracked symlink targets
+// as link text, never as a path to follow.
+func projection(work *gitstore.Repo, revision string) error {
+	ordinary := gitstore.Repo{Store: work.Root, Format: work.Format}
+	entries, err := ordinary.Entries(revision, nil)
+	if err != nil {
+		return err
+	}
+	for path, want := range entries {
+		got, err := work.LiveEntry(path)
+		if err != nil {
+			return err
+		}
+		if got.OID != want.OID {
+			return fmt.Errorf("unexpected edits at %q", path)
+		}
+		if got.Mode != want.Mode {
+			return fmt.Errorf("unexpected mode change at %q", path)
+		}
+	}
+	return nil
+}
+
+func clean(work *gitstore.Repo, revision string) error {
+	if _, err := work.IndexDigest(); err != nil {
+		return err
+	}
+	// projection compares every tracked entry independently.
+	changes, err := work.ReportedChanges()
+	if err != nil {
+		return err
+	}
+	if err := projection(work, revision); err != nil {
+		return err
+	}
+	if len(changes) != 0 {
+		return errors.New("unexpected edits, staged changes or untracked files in the export checkout")
+	}
+	return nil
+}
+
+func commit(p ExportPlan, work *gitstore.Repo, parent string, i int) (string, error) {
+	step, change := p.Steps[i], p.Changes[i]
+	private := &gitstore.Repo{Store: p.Store, Format: p.Format}
+	g := git(work.Root)
+	if err := stage(private, work, parent, step, change); err != nil {
+		return "", err
+	}
+	if err := g.unchanged(p.Policy); err != nil {
+		return "", err
+	}
+	if ref, err := g.head(); err != nil || ref != "HEAD" {
+		return "", errors.New("expected a detached export checkout")
+	}
+	message := strings.TrimRight(step.Message, "\n") + "\n"
+	if _, err := g.run(message, "commit", "--quiet", "--cleanup=verbatim", "--file=-"); err != nil {
+		return "", fmt.Errorf("ordinary commit failed, inspect hooks and signing policy: %w", err)
+	}
+	oid, err := work.Head()
+	if err != nil {
+		return "", err
+	}
+	if err := p.verifyCommit(g, parent, oid, i); err != nil {
+		return "", err
+	}
+	if err := clean(work, oid); err != nil {
+		return "", err
+	}
+	if err := p.checkBase(); err != nil {
+		return "", err
+	}
+	return oid, nil
+}
+
+func (p ExportPlan) verifyCommit(g git, parent, oid string, i int) error {
+	step := p.Steps[i]
+	if actual, err := g.read("rev-list", "--parents", "-1", oid); err != nil || actual != oid+" "+parent || oid == step.Tip {
+		return errors.New("ordinary commit does not have the expected public ancestry")
+	}
+	if tree, err := g.read("rev-parse", "--verify", oid+"^{tree}"); err != nil || tree != p.Changes[i].Tree {
+		return errors.New("committed tree differs from the approved task, inspect hooks")
+	}
+	message := strings.TrimRight(step.Message, "\n") + "\n"
+	if msg, err := g.read("show", "-s", "--no-show-signature", "--format=%B", oid); err != nil || msg != message {
+		return errors.New("committed message differs from the approved task, inspect hooks")
+	}
+	ident, err := g.read("show", "-s", "--no-show-signature", "--format=%an <%ae>%x00%cn <%ce>", oid)
+	if err != nil || fingerprint(ident) != p.Policy.IdentityDigest {
+		return errors.New("commit author or committer differs from the approved identity")
+	}
+	if p.Policy.Signing {
+		if _, err := g.read("verify-commit", oid); err != nil {
+			return fmt.Errorf("ordinary commit signature could not be verified: %w", err)
+		}
+	}
+	return nil
+}
+
+func (p ExportPlan) receipt(work *gitstore.Repo) Exported {
+	return Exported{
+		PlanID: p.ID, Root: p.Root, RootIdentity: p.RootIdentity, StoreIdentity: p.StoreIdentity,
+		Destination: p.Destination, Identity: work.Identity, HeadRef: p.HeadRef, Branch: p.Branch,
+		Base: p.Base, Tree: p.Changes[len(p.Changes)-1].Tree,
+	}
+}
+
+// Export leaves any partially-created checkout in place on error. Hook output,
+// new files and even detached commits may belong to the operator. Recovery
+// inspects them before deciding what to retain. Never clean or reset them here.
+func Export(spec ExportSpec, approval string) (Exported, error) {
+	return ExportChecked(spec, approval, nil)
+}
+
+// ExportChecked lets the coordinator revalidate task state before the
+// first write and again after any commit hooks, before creating the ref.
+func ExportChecked(spec ExportSpec, approval string, check func() error) (Exported, error) {
+	var e Exported
+	p, err := PreviewExport(spec)
+	if err != nil {
+		return e, err
+	}
+	if approval == "" || approval != p.ID {
+		return e, errors.New("export approval does not match the current plan, preview again")
+	}
+	r, err := liveProject(p.Root, p.RootIdentity, p.Base, p.HeadRef)
+	if err != nil {
+		return e, err
+	}
+	r.Store = p.Store
+	if err := r.DeliveryCapabilities(); err != nil {
+		return e, err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return e, err
+		}
+	}
+	if err := os.Mkdir(p.Destination, 0700); err != nil {
+		return e, err
+	}
+	if _, err := git(p.Root).read("worktree", "add", "--quiet", "--detach", "--checkout",
+		"--", p.Destination, p.Base); err != nil {
+		return e, fmt.Errorf("create separate review worktree: %w", err)
+	}
+	work, err := gitstore.Discover(p.Destination)
+	if err != nil {
+		return e, err
+	}
+	g := git(work.Root)
+	live, err := liveProject(p.Root, p.RootIdentity, p.Base, p.HeadRef)
+	if err != nil {
+		return e, err
+	}
+	if work.Root != p.Destination || work.CommonDir != live.CommonDir || work.GitDir == live.GitDir {
+		return e, errors.New("unexpected review worktree identity")
+	}
+	if head, err := work.Head(); err != nil || head != p.Base {
+		return e, errors.New("review worktree did not start at the approved base")
+	}
+	if err := g.unchanged(p.Policy); err != nil {
+		return e, err
+	}
+	if err := clean(work, p.Base); err != nil {
+		return e, err
+	}
+	e = p.receipt(work)
+	parent := p.Base
+	for i, step := range p.Steps {
+		oid, err := commit(p, work, parent, i)
+		if err != nil {
+			return e, fmt.Errorf("export task %d: %w", step.Task, err)
+		}
+		e.Commits = append(e.Commits, oid)
+		parent = oid
+	}
+	e.Commit = parent
+	if check != nil {
+		if err := check(); err != nil {
+			return e, err
+		}
+	}
+	if err := p.attach(g, e); err != nil {
+		return e, fmt.Errorf("%w: %v", ErrExportUncertain, err)
+	}
+	return e, nil
+}
+
+func (p ExportPlan) attach(g git, e Exported) error {
+	// Atomically require an absent review branch, the reviewed source branch
+	// tip (when attached), and the detached checkout's exact final commit.
+	// Detached live HEAD is checked immediately before and after publication.
+	ref := "refs/heads/" + p.Branch
+	tx := "start\noption no-deref\nsymref-update HEAD " + ref + " oid " + e.Commit +
+		"\noption no-deref\ncreate " + ref + " " + e.Commit + "\n"
+	if p.HeadRef != "HEAD" {
+		tx += "verify " + p.HeadRef + " " + p.Base + "\n"
+	}
+	if _, err := g.run(tx+"prepare\ncommit\n", "update-ref", "--stdin"); err != nil {
+		return fmt.Errorf("could not attach review branch, inspect local refs before recovery: %w", err)
+	}
+	if err := p.checkBase(); err != nil {
+		return err
+	}
+	if err := g.unchanged(p.Policy); err != nil {
+		return err
+	}
+	return InspectExport(e)
+}
+
+// Valid reports whether the saved plan is internally consistent without
+// inspecting a checkout that may have changed since the operation.
+func (p ExportPlan) Valid() bool {
+	id := p.ID
+	p.ID = ""
+	return len(p.Changes) != 0 && len(p.Changes) == len(p.Steps) && id == fingerprint(p)
+}
+
+// InspectPlannedExport reconstructs a candidate after a lost reply using the
+// exact plan stored before Export ran. It makes no repairs and never creates a
+// second worktree or branch. A match is evidence for an explicit recovery
+// decision, not proof of which process created that history.
+func InspectPlannedExport(p ExportPlan) (Exported, error) {
+	var e Exported
+	if !p.Valid() {
+		return e, errors.New("invalid journaled export plan")
+	}
+	if err := p.checkBase(); err != nil {
+		return e, err
+	}
+	if key, err := directoryKey(filepath.Dir(p.Destination)); err != nil || key != p.ParentIdentity {
+		return e, errors.New("export parent changed since approval")
+	}
+	if key, err := directoryKey(p.Store); err != nil || key != p.StoreIdentity {
+		return e, errors.New("private export store changed since approval")
+	}
+	work, err := gitstore.Discover(p.Destination)
+	if err != nil {
+		return e, err
+	}
+	if work.Root != p.Destination || work.Format != p.Format {
+		return e, errors.New("unexpected recovery checkout")
+	}
+	e = p.receipt(work)
+	e.Commit, err = work.Head()
+	if err != nil {
+		return e, err
+	}
+	ordinary := gitstore.Repo{Store: work.Root, Format: p.Format}
+	e.Commits, err = ordinary.FirstParentChain(p.Base, e.Commit)
+	if err != nil || len(e.Commits) != len(p.Steps) {
+		return e, errors.New("export is incomplete or has an unexpected public history")
+	}
+	if err := InspectExport(e); err != nil {
+		return e, err
+	}
+	g := git(work.Root)
+	if err := g.unchanged(p.Policy); err != nil {
+		return e, err
+	}
+	private := gitstore.Repo{Store: p.Store, Format: p.Format}
+	parent := p.Base
+	for i, oid := range e.Commits {
+		if err := private.Verify(p.Steps[i].Tip); err != nil {
+			return e, err
+		}
+		if err := p.verifyCommit(g, parent, oid, i); err != nil {
+			return e, err
+		}
+		parent = oid
+	}
+	return e, nil
+}
+
+// InspectExport checks the actual candidate again, independent of the private
+// task tip and any mutable branch names handed to the CLI.
+func InspectExport(e Exported) error {
+	if e.PlanID == "" || len(e.Commits) == 0 || e.Commits[len(e.Commits)-1] != e.Commit {
+		return errors.New("missing completed export receipt")
+	}
+	live, err := liveProject(e.Root, e.RootIdentity, e.Base, e.HeadRef)
+	if err != nil {
+		return err
+	}
+	work, err := gitstore.Discover(e.Destination)
+	if err != nil {
+		return err
+	}
+	if work.Identity != e.Identity || work.Root != e.Destination || work.CommonDir != live.CommonDir || work.GitDir == live.GitDir {
+		return errors.New("review worktree identity changed")
+	}
+	g := git(work.Root)
+	if ref, err := g.head(); err != nil || ref != "refs/heads/"+e.Branch {
+		return errors.New("review branch changed or is detached")
+	}
+	if head, err := work.Head(); err != nil || head != e.Commit {
+		return errors.New("approved export commit changed")
+	}
+	if tree, err := g.read("rev-parse", "--verify", "HEAD^{tree}"); err != nil || tree != e.Tree {
+		return errors.New("approved export tree changed")
+	}
+	ordinary := gitstore.Repo{Store: work.Root, Format: work.Format}
+	chain, err := ordinary.FirstParentChain(e.Base, e.Commit)
+	if err != nil || !slices.Equal(chain, e.Commits) {
+		return errors.New("public history no longer matches the approved stack")
+	}
+	return clean(work, e.Commit)
+}
+
+// PinExport retains the new ordinary commit for a fresh check, without
+// crediting the original task's receipts or adding a remote to the store.
+func PinExport(e Exported, store string) error {
+	if err := InspectExport(e); err != nil {
+		return err
+	}
+	if key, err := directoryKey(store); err != nil || key != e.StoreIdentity {
+		return errors.New("private export store identity changed")
+	}
+	r := gitstore.Repo{Store: store}
+	if err := r.Verify(e.Base); err != nil {
+		return err
+	}
+	if err := r.Import(e.Destination, e.Commit); err != nil {
+		return err
+	}
+	if err := r.Verify(e.Commit); err != nil {
+		return err
+	}
+	return InspectExport(e)
+}

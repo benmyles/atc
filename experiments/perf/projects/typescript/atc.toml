@@ -1,0 +1,15 @@
+[quick]
+command = ["npm", "run", "check"]
+
+[prepare.compiler]
+command = ["npm", "ci", "--offline", "--ignore-scripts", "--no-bin-links", "--no-audit", "--no-fund"]
+inputs = ["package.json", "package-lock.json", ".npmrc", "typescript-5.9.3.tgz"]
+outputs = ["node_modules"]
+
+[checks.all]
+prepare = ["compiler"]
+command = ["npm", "test"]
+caches = ["dist"]
+
+[runner]
+tools = ["node", "npm"]

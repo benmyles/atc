@@ -1,5 +1,9 @@
 # Building ATC
 
+See the [acceptance report](docs/acceptance.md) for the executable checks
+against these milestones, and the [operator guide](docs/operator.md) for the
+current interface.
+
 Follow the [product design](ATC_DESIGN.md) and [native Git protocol](GIT_PROTOCOL.md). The intended runtime is a Go CLI, SQLite and the installed Git executable. Use the same worker commands with a human, an editor hook or an automated client. The examples describe proposed behavior.
 
 ## 1. Prove a private task history

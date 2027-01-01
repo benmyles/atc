@@ -2,7 +2,10 @@
 
 ATC coordinates coding agents in a shared development checkout. The worker interface is `atc`. Ordinary editors and language servers stay on the live files. A Go binary uses SQLite and the installed Git executable behind that interface.
 
-This is a design proposal. The [native Git experiment](experiments/native-git.py) exercises the storage model. Delivery steps are in the [implementation plan](IMPLEMENTATION_PLAN.md).
+This is the original design proposal. Use the [operator guide](docs/operator.md)
+for shipped commands and the [acceptance report](docs/acceptance.md) for
+implemented boundaries and test coverage. The [native Git experiment](experiments/native-git.py)
+exercises the storage model. Delivery steps are in the [implementation plan](IMPLEMENTATION_PLAN.md).
 
 ## What a lead should be able to do
 
