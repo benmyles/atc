@@ -24,6 +24,16 @@ func (a *App) checkStaleComposition(s *State, p *proposal) error {
 		}
 	}
 	if len(stale) == 0 {
+		// A live LFS rule may be a different task's draft. Check both
+		// planned trees before offering approval or retaining any media.
+		for path, f := range p.Proposed {
+			if f.LFS != nil || path == ".gitattributes" || strings.HasSuffix(path, "/.gitattributes") {
+				if err := a.previewComposition(s, p); err != nil {
+					return conflict("review the proposed Git attributes and selection: %v", err)
+				}
+				break
+			}
+		}
 		return nil
 	}
 	compositionErr := a.previewComposition(s, p)

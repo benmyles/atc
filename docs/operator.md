@@ -39,12 +39,12 @@ keeps the recorded digest and lease settings. The missing policy cannot
 run. A changed policy requires a new grant. The
 [configuration guide](profiles.md) explains what can run in each checkout.
 
-**Upgrading to 0.2.3.** Resolve interrupted work with the previous binary
+**Upgrading to 0.2.4.** Resolve interrupted work with the previous binary
 and stop clients first. Back up the private state, install the new binary
 and run `atc upgrade` per initialized checkout. A single SQLite transaction
 migrates schema 1 or 2 to 3. It keeps the existing content stamps for stale
 read detection. Re-read a draft after upgrading before using `claim --review`.
-Projects on 0.2.1 and 0.2.2 already use schema 3. Version 0.2.2 added optional
+Projects on 0.2.1 through 0.2.3 already use schema 3. Version 0.2.2 added optional
 move and review information to that state. Upgrade all writers together
 to retain that information. The CLI JSON envelope remains at version 1.
 Review [installed project guides](clients.md) when updating clients.
@@ -110,6 +110,54 @@ inconsistent record requires review
 of a verified backup. Preserve the live files and the entire private
 project directory. Recreating a Git pin cannot restore lost ownership
 or approval records.
+
+## Git LFS
+
+Install Git LFS on the host. Keep the tracking rules in versioned
+`.gitattributes` files. ATC reads nested rules and handles the normal
+`filter=lfs diff=lfs merge=lfs -text` form, including empty files and
+executable modes. It accepts the standard local filters installed by
+Git LFS and its skip-smudge configuration. Custom filter commands,
+extension transforms and noncanonical pointers require separate review.
+
+Run `atc doctor --json` before initialization. Under `git_lfs`,
+`executable` reports whether the helper is on PATH. `head_files` and
+`integration_files` count nonempty LFS entries in the respective revisions
+when available. ATC can import a fully expanded checkout or a pointer-only
+checkout with the corresponding objects in the common LFS cache. A local
+`lfs.storage` setting can point to separate storage. Initialization never
+fetches media. If a payload is missing, have the operator fetch the
+identified revision with Git LFS or restore the object from backup, then
+repeat the diagnostic. Preserve any edits in the checkout.
+
+Claim the asset before editing. For a tracking change, claim the matching
+`.gitattributes` and all affected files before changing the rule. Include
+the conversions in one checkpoint. For example, to add a new asset type
+to a project with task 12 already started, use
+
+```sh
+atc --as W1 claim art/.gitattributes art/banner.bin
+# Edit art/.gitattributes and write the asset.
+atc --as W1 diff --mine
+atc --as W1 checkpoint --preview
+```
+
+The diff shows pointer changes. Review the SHA-256 and byte count and
+inspect the asset with a suitable tool. `atc read` returns the live bytes
+up to 64 MiB. Above that limit it streams the file to compute its pointer,
+prints the pointer with a notice, and records the observation. JSON reports
+`lfs.oid`, `lfs.size`, `pointer` and, for large expanded files,
+`content_omitted`. A live pointer remains a pointer until an operator
+hydrates it or an approved restore installs the payload.
+
+Budget space for private objects, the verification checkout and its
+temporary LFS cache. Keep `objects.git/lfs/objects` in backups alongside
+the private Git objects, pins and SQLite state. A check or restore can
+still use a retained version after pruning the ordinary cache. Missing
+or corrupt private payloads invalidate their pins. Inspect
+`atc recover --preview` and restore matching objects from backup.
+[Export and publication](delivery.md#git-lfs-delivery) have separate
+approval boundaries.
 
 ## Coordinate workers
 
@@ -743,9 +791,10 @@ their requested contents. Keep those out of unattended diagnostics.
 ATC uses local Linux filesystems with advisory locks and owner-only private
 state. Grant workers compatible access to the same checkout. Ordinary
 changes support single-link regular files up to 64 MiB each and up to
-256 MiB captured per checkpoint. Private Git responses and live diffs
-are bounded at 128 MiB. Do not rely on hunk attribution, active Git
-content transforms, submodules, sparse or shallow checkouts. File ownership
+256 MiB captured per checkpoint. These limits count the small Git LFS
+pointer. ATC streams its payload separately. Private Git responses and live diffs
+are bounded at 128 MiB. Do not rely on hunk attribution, Git
+content transforms other than standard LFS, submodules, sparse or shallow checkouts. File ownership
 covers complete paths. Trusted editors and hooks cannot prevent arbitrary
 same-account writers from mixing bytes between observations.
 

@@ -27,6 +27,9 @@ func (a *App) verifyHistory(s *State, prepared ...string) error {
 		return err
 	}
 	if len(broken) > 0 {
+		if err := a.repo.Verify(broken[0]); err != nil {
+			return missing("retained revision %s is unavailable; inspect atc recover. %v", broken[0], err)
+		}
 		return missing("retained revision %s is unavailable; inspect atc recover", broken[0])
 	}
 	return nil
@@ -125,6 +128,9 @@ func (p *proposal) moveVersion(s *State) string {
 			deletes = true
 		} else {
 			incoming[f.OID] = true
+			if f.Alternate != "" {
+				incoming[f.Alternate] = true
+			}
 		}
 	}
 	relevant := map[string][]draftOrigin{}
@@ -173,6 +179,9 @@ func (p *proposal) bindMoveSources(s *State, unchanged map[string]gitstore.Captu
 	for path, f := range p.Proposed {
 		if f.OID != "" && p.Before[path].OID != f.OID {
 			incoming[f.OID] = true
+			if f.Alternate != "" {
+				incoming[f.Alternate] = true
+			}
 		}
 		m := s.activeMove(s.Claims[path])
 		if m == nil {
@@ -227,6 +236,15 @@ func (a *App) unselectedMoves(s *State, p *proposal) error {
 	outgoing := map[string]bool{}
 	var adds, deletes bool
 	for path, f := range p.Proposed {
+		// Recovery reloads the proposal without transient capture data.
+		if f.OID != "" && f.Data == nil {
+			live, err := a.repo.MoveCapture(path, false)
+			if err != nil || live.Identity != f.Identity || live.Entry != f.Entry {
+				return conflict("draft changed at %q", path)
+			}
+			f.Alternate = live.Alternate
+			p.Proposed[path] = f
+		}
 		before := p.Before[path].OID
 		if before != f.OID {
 			if before == "" {
@@ -238,6 +256,9 @@ func (a *App) unselectedMoves(s *State, p *proposal) error {
 				deletes = true
 			} else {
 				incoming[f.OID] = true
+				if f.Alternate != "" {
+					incoming[f.Alternate] = true
+				}
 			}
 		}
 		for _, old := range s.DraftOrigins[path] {
@@ -291,7 +312,7 @@ func (a *App) unselectedMoves(s *State, p *proposal) error {
 			return conflict("ambiguous path change at %q. Inspect before checkpoint", d.Path)
 		}
 		uncertain := d.Task == 0 || d.Task == p.Task
-		match := matchingMove(old, d.Current, incoming, outgoing)
+		match := matchingMove(old, d.Current, incoming, outgoing) || old.OID != d.Current.OID && outgoing[d.alternate]
 		if match && !incoming[old.OID] && s.reviewedCopy(p, d) {
 			match = false
 		}

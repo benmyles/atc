@@ -268,7 +268,8 @@ func TestClientWorkflow(t *testing.T) {
 		p.send(host, pre, tool, "bind", bind, false)
 		p.atc("--as", worker, "start", id)
 		p.send(host, post, tool, "bind", bind, false)
-		p.send(host, pre, tool, "git", object{arg: "git status"}, true)
+		p.send(host, pre, tool, "inspect", object{arg: "git status"}, false)
+		p.send(host, pre, tool, "git", object{arg: "git add app.go"}, true)
 	}
 	read := object{"Path": "app.go"}
 	p.send("agy", post, "read_file", "read", read, false)

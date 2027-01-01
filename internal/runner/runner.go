@@ -54,8 +54,10 @@ type job struct {
 	slot                *slot
 	log                 *commandLog
 	repo, home, gitPath string
+	lfsPath             string
 	gitEnv, paths       []string
 	files               map[string]gitstore.Entry
+	lfs                 map[string]gitstore.LFSObject
 	keys, identities    map[string]string
 	uncertain           bool
 }
@@ -205,6 +207,9 @@ func (j *job) run() (err error) {
 	}
 	j.result.Valid = true
 	j.result.Validation = "detached HEAD, Git metadata, tracked blob IDs, modes and file identities, declared inputs and installation stamps"
+	if len(j.lfs) > 0 {
+		j.result.Validation += ", Git LFS payload sizes and SHA-256"
+	}
 	return nil
 }
 

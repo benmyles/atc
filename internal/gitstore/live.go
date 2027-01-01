@@ -5,9 +5,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -259,33 +259,32 @@ func (r *Repo) CheckIndex(base string, paths []string) error {
 	return nil
 }
 
-const driverPattern = `filter\..*\.(clean|process)`
+const driverPattern = `filter\..*\.(clean|process)|filter\.lfs\.smudge`
 
-var errDrivers = fmt.Errorf("%w. Repository-local Git clean/process filters are unsupported", ErrUnsupportedCheckout)
+var errDrivers = fmt.Errorf("%w. Only standard Git LFS filter commands are supported", ErrUnsupportedCheckout)
 
-// No project code is trusted during discovery or status. Porcelain may call
-// clean/process drivers even when it intends only to refresh a stat entry.
-// The environment excludes system and global configuration. Reject a local
-// driver before status, regardless of whether its attributes currently match.
-func (r *Repo) checkDrivers() error {
-	_, err := (command{dir: r.Root}).run("config", "--name-only", "--get-regexp",
-		"^"+driverPattern+"$")
-	if exited(err, 1) {
-		return nil
+// Permit the stock settings written by git lfs install, including
+// --skip-smudge. Never treat the driver name alone as an authorization.
+func standardLFSDriver(key, value string) bool {
+	switch key {
+	case "filter.lfs.clean":
+		return value == "git-lfs clean -- %f" || value == "git-lfs clean %f"
+	case "filter.lfs.process":
+		return value == "git-lfs filter-process" || value == "git-lfs filter-process --skip"
+	case "filter.lfs.smudge":
+		return value == "git-lfs smudge -- %f" || value == "git-lfs smudge --skip -- %f" || value == "git-lfs smudge %f"
 	}
-	if err != nil {
-		return err
-	}
-	return errDrivers
+	return false
 }
 
 // ReportedChanges reads the staged and untracked classifications from
 // Git. Use this alone only when every tracked input is checked separately.
 func (r *Repo) ReportedChanges() (map[string]string, error) {
-	if err := r.checkDrivers(); err != nil {
+	if err := r.CheckSettings(); err != nil {
 		return nil, err
 	}
-	return status(command{dir: r.Root}, "all")
+	changes, err := status(command{dir: r.Root}, "all")
+	return r.cleanStatus(changes, err)
 }
 
 // Changes supplements ordinary status with a clean index populated from
@@ -293,7 +292,7 @@ func (r *Repo) ReportedChanges() (map[string]string, error) {
 // second when a tool preserves timestamps. A fresh index has no cached
 // stat data. Keep the original XY classifications for staged edits.
 func (r *Repo) Changes() (map[string]string, error) {
-	return r.changes(r.Root, "HEAD")
+	return r.cleanStatus(r.changes(r.Root, "HEAD"))
 }
 
 // ChangesFrom includes paths that changed when a user advanced HEAD
@@ -401,18 +400,45 @@ func status(cmd command, untracked string) (map[string]string, error) {
 // CheckCheckout reports unsupported checkout settings and committed source
 // inputs without importing them or changing live files.
 func (r *Repo) CheckCheckout(base string) error {
+	_, err := r.InspectCheckout(base)
+	return err
+}
+
+// InspectCheckout also reports nonempty payloads selected by committed
+// attributes. Existing private media can satisfy later reinspection.
+func (r Repo) InspectCheckout(base string) (map[string]LFSObject, error) {
 	cmd := command{dir: r.Root}
 	shallow, err := cmd.line("rev-parse", "--is-shallow-repository")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if shallow != "false" {
-		return fmt.Errorf("%w. A shallow history cannot be imported independently", ErrUnsupportedCheckout)
+		return nil, fmt.Errorf("%w. A shallow history cannot be imported independently", ErrUnsupportedCheckout)
 	}
 	if err := r.CheckSettings(); err != nil {
-		return err
+		return nil, err
 	}
-	return r.checkRevision(r.Root, base)
+	objects, err := r.revisionObjects(r.Root, base)
+	if err != nil {
+		return nil, err
+	}
+	if len(objects) > 0 {
+		r.storage, err = r.LFSStorage()
+		if err != nil {
+			return nil, err
+		}
+	}
+	for path, o := range objects {
+		f, err := r.sourceLFS(path, o, "", false)
+		if err == nil {
+			err = o.copy(io.Discard, f)
+			f.Close()
+		}
+		if err != nil && (r.Store == "" || r.WriteLFS(o, io.Discard) != nil) {
+			return objects, fmt.Errorf("%w. Git LFS object %s for %q missing or corrupt. Fetch or restore the object and retry", ErrUnsupportedCheckout, o.OID, path)
+		}
+	}
+	return objects, nil
 }
 
 // CheckSettings reads the effective checkout policy. A --local query
@@ -433,7 +459,7 @@ func (r *Repo) CheckSettings() error {
 	effective := map[string]string{}
 	for _, record := range settings {
 		key, value, _ := strings.Cut(record, "\n")
-		if strings.HasPrefix(key, "filter.") {
+		if strings.HasPrefix(key, "filter.") && !standardLFSDriver(key, value) {
 			return errDrivers
 		}
 		effective[key] = value
@@ -481,20 +507,56 @@ func (r *Repo) checkLocalAttributes() error {
 	if err != nil {
 		return err
 	}
-	return checkAttributes(r.Root, source, paths)
+	tracked, err := attributes(r.Root, source, paths, true)
+	if err == nil && len(tracked) != 0 {
+		return fmt.Errorf("%w. Git LFS requires versioned attributes", ErrUnsupportedCheckout)
+	}
+	return err
 }
 
-func (r *Repo) checkRevision(dir, rev string) error {
-	entries, err := r.entriesAt(dir, rev, nil)
+// LiveView batches attribute lookup for one observation. Do not reuse it
+// across edits, approval checks or generation changes.
+func (r Repo) LiveView(paths []string) (*Repo, error) {
+	var err error
+	r.liveLFS, err = attributes(r.Root, "", paths, false)
+	return &r, err
+}
+
+// Raw status compares hydrated files against Git pointer blobs. Remove
+// only unstaged false positives under HEAD's rules. Keep staged work and
+// untracked files protected, regardless of live attribute edits.
+func (r *Repo) cleanStatus(changes map[string]string, err error) (map[string]string, error) {
+	if err != nil || len(changes) == 0 {
+		return changes, err
+	}
+	var paths []string
+	for path, xy := range changes {
+		if xy == " M" {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) == 0 {
+		return changes, nil
+	}
+	head, err := r.Head()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	paths := make([]string, 0, len(entries))
-	for path := range entries {
-		paths = append(paths, path)
+	tracked, err := attributes(r.Root, head, paths, false)
+	if err != nil || len(tracked) == 0 {
+		return changes, err
 	}
-	sort.Strings(paths)
-	return checkAttributes(dir, rev, paths)
+	entries, err := r.entriesAt(r.Root, head, paths)
+	if err != nil {
+		return nil, err
+	}
+	for path := range tracked {
+		f, err := r.CaptureAs(path, true)
+		if err == nil && f.Entry == entries[path] {
+			delete(changes, path)
+		}
+	}
+	return changes, nil
 }
 
 func nulNames(paths []string, prefix string) []byte {
@@ -507,37 +569,55 @@ func nulNames(paths []string, prefix string) []byte {
 	return input.Bytes()
 }
 
-func checkAttributes(dir, source string, paths []string) error {
+func attributes(dir, source string, paths []string, strict bool) (map[string]bool, error) {
+	tracked := map[string]bool{}
 	if len(paths) == 0 {
-		return nil
+		return tracked, nil
 	}
 	args := []string{"check-attr", "-z", "--stdin"}
 	if source != "" {
 		args = append(args, "--source="+source)
 	}
-	args = append(args, "filter", "ident", "working-tree-encoding", "text", "eol", "crlf")
+	args = append(args, ConversionAttributes()...)
 	raw, err := (command{dir: dir, input: nulNames(paths, "")}).run(args...)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	return ParseAttributes(raw, paths, strict)
+}
+
+func ConversionAttributes() []string {
+	return []string{"filter", "ident", "working-tree-encoding", "text", "eol", "crlf"}
+}
+
+func ParseAttributes(raw []byte, paths []string, strict bool) (map[string]bool, error) {
+	tracked := map[string]bool{}
+	names := ConversionAttributes()
 	fields, err := records(raw)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(fields) != len(paths)*6*3 {
-		return errors.New("incomplete Git attribute report")
+	if len(fields) != len(paths)*len(names)*3 {
+		return nil, errors.New("incomplete Git attribute report")
 	}
 	for i := 0; i < len(fields); i += 3 {
 		path, name, value := fields[i], fields[i+1], fields[i+2]
-		if path != paths[i/18] {
-			return errors.New("unexpected path in Git attribute report")
+		if path != paths[i/(3*len(names))] || name != names[(i/3)%len(names)] {
+			return nil, errors.New("unexpected path in Git attribute report")
 		}
 		if value == "unspecified" || value == "unset" {
 			continue
 		}
-		return fmt.Errorf("%w. Unsupported Git attribute %q at %q", ErrUnsupportedCheckout, name, path)
+		if name == "filter" && value == "lfs" {
+			tracked[path] = true
+			continue
+		}
+		if !strict {
+			continue
+		}
+		return nil, fmt.Errorf("%w. Unsupported Git attribute %q at %q", ErrUnsupportedCheckout, name, path)
 	}
-	return nil
+	return tracked, nil
 }
 
 // CheckPaths runs before ownership and again before admission. It checks
@@ -567,5 +647,6 @@ func (r *Repo) CheckPaths(paths []string) error {
 	if !exited(err, 1) {
 		return err
 	}
-	return checkAttributes(r.Root, "", paths)
+	_, err = attributes(r.Root, "", paths, true)
+	return err
 }

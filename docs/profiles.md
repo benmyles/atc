@@ -147,9 +147,15 @@ ATC compares Git metadata and tracked file contents, modes and filesystem
 identities before preparation, after each installer and after execution. This
 detects ordinary rewrites even if a command restores the original bytes. A
 transient external write between observations can still escape detection.
-Regular inputs are limited to 64 MiB each. Internal tracked symlinks must
+Ordinary inputs are limited to 64 MiB each. For [Git LFS](operator.md#git-lfs),
+ATC streams verified payloads from private storage into the detached
+checkout before preparation. Every source validation compares expanded
+bytes with the pinned pointer. Replacing a payload with its pointer
+invalidates the result. When Git LFS is installed, the runner sets up
+its clean command with separate temporary storage so Git diffs inside
+a check can recognize expanded files. Internal tracked symlinks must
 resolve to tracked content. Watched paths must be free of symlinks.
-Submodules, content-transforming Git attributes and hard-linked installation
+Submodules, other content-transforming Git attributes and hard-linked installation
 files are unsupported.
 
 Inspect `atc receipt REQUEST --json` for the exact recipe, revision, validation

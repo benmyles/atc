@@ -27,8 +27,13 @@ type Entry struct {
 // observed file identity. Never serialize file contents into state or logs.
 type Captured struct {
 	Entry
-	Data     []byte `json:"-"`
-	Identity string `json:"identity"`
+	Data     []byte     `json:"-"`
+	Identity string     `json:"identity"`
+	LFS      *LFSObject `json:"lfs,omitempty"`
+	Pointer  bool       `json:"pointer,omitempty"`
+	Content  []byte     `json:"-"`
+	// Alternate is used only to correlate moves across the LFS boundary.
+	Alternate string `json:"-"`
 }
 
 // SameAfterRename compares the reviewed version of a displaced regular file
@@ -47,7 +52,7 @@ func blobID(format string, data []byte) (string, error) {
 	return gitObjectID(format, "blob", data)
 }
 
-func gitObjectID(format, kind string, data []byte) (string, error) {
+func objectHash(format, kind string, size int64) (hash.Hash, error) {
 	var h hash.Hash
 	switch format {
 	case "sha1":
@@ -55,9 +60,17 @@ func gitObjectID(format, kind string, data []byte) (string, error) {
 	case "sha256":
 		h = sha256.New()
 	default:
-		return "", fmt.Errorf("unsupported object format %q", format)
+		return nil, fmt.Errorf("unsupported object format %q", format)
 	}
-	fmt.Fprintf(h, "%s %d\x00", kind, len(data))
+	fmt.Fprintf(h, "%s %d\x00", kind, size)
+	return h, nil
+}
+
+func gitObjectID(format, kind string, data []byte) (string, error) {
+	h, err := objectHash(format, kind, int64(len(data)))
+	if err != nil {
+		return "", err
+	}
 	h.Write(data)
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -183,9 +196,6 @@ func (r *Repo) openFile(path string, read, allowLink bool) (*os.File, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG && !(isLink && allowLink) || st.Nlink != 1 {
 		return nil, fmt.Errorf("%q must be a regular file without links", path)
 	}
-	if st.Size > maxFile {
-		return nil, fmt.Errorf("%q exceeds capture limit of %d bytes", path, maxFile)
-	}
 	flags := unix.O_PATH
 	if read && !isLink {
 		flags = unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOCTTY
@@ -288,7 +298,7 @@ func sameFile(a, b *unix.Stat_t) bool {
 func fileStat(f *os.File) (unix.Stat_t, error) {
 	var s unix.Stat_t
 	err := unix.Fstat(int(f.Fd()), &s)
-	if err == nil && (s.Nlink != 1 || s.Size < 0 || s.Size > maxFile) {
+	if err == nil && (s.Nlink != 1 || s.Size < 0) {
 		err = fmt.Errorf("invalid file identity or size for %q", f.Name())
 	}
 	return s, err
@@ -297,18 +307,45 @@ func fileStat(f *os.File) (unix.Stat_t, error) {
 // Capture reads the exact single buffer later supplied to hash-object. Check
 // the descriptor as well as the final path. An editor may save with rename.
 func (r *Repo) Capture(path string) (Captured, error) {
-	return r.capture(path, false)
+	return r.capture(path, false, false)
+}
+
+// ReadCapture includes bounded live bytes for an explicit worker read.
+// Large LFS files return their reviewed pointer and payload metadata.
+func (r *Repo) ReadCapture(path string) (Captured, error) {
+	return r.capture(path, false, true)
+}
+
+// CaptureAs uses a known projection, even when the file is temporarily
+// named by the restore journal or the live attributes have changed.
+func (r *Repo) CaptureAs(path string, lfs bool) (Captured, error) {
+	return r.captureFile(path, false, false, lfs)
 }
 
 // LiveEntry compares raw worktree content to tree entries for status and
 // final verification. A symlink contributes its stored target text, never
 // the contents of its referent. Ownership still requires Capture.
 func (r *Repo) LiveEntry(path string) (Entry, error) {
-	c, err := r.capture(path, true)
+	c, err := r.capture(path, true, false)
 	return c.Entry, err
 }
 
-func (r *Repo) capture(path string, allowLink bool) (Captured, error) {
+func (r *Repo) capture(path string, allowLink, include bool) (Captured, error) {
+	if err := validateName(path); err != nil {
+		return Captured{}, err
+	}
+	tracked := r.liveLFS
+	if tracked == nil && r.GitDir != "" {
+		var err error
+		tracked, err = attributes(r.Root, "", []string{path}, false)
+		if err != nil {
+			return Captured{}, err
+		}
+	}
+	return r.captureFile(path, allowLink, include, tracked[path])
+}
+
+func (r *Repo) captureFile(path string, allowLink, include, lfs bool) (Captured, error) {
 	f, err := r.openFile(path, true, allowLink)
 	if err != nil || f == nil {
 		return Captured{}, err
@@ -319,7 +356,13 @@ func (r *Repo) capture(path string, allowLink bool) (Captured, error) {
 		return Captured{}, err
 	}
 	isLink := before.Mode&unix.S_IFMT == unix.S_IFLNK
-	var data []byte
+	var data, content []byte
+	var object *LFSObject
+	var stub bool
+	var alternate string
+	if (!lfs || isLink) && before.Size > maxFile {
+		return Captured{}, fmt.Errorf("%q exceeds capture limit of %d bytes", path, maxFile)
+	}
 	if isLink {
 		// O_PATH|O_NOFOLLOW pins the link inode itself on Linux. Reading
 		// through the fd with an empty pathname avoids reopening by name.
@@ -329,6 +372,23 @@ func (r *Repo) capture(path string, allowLink bool) (Captured, error) {
 			return Captured{}, err
 		}
 		data = data[:n]
+	} else if lfs && before.Size != 0 {
+		raw, err := objectHash(r.Format, "blob", before.Size)
+		if err != nil {
+			return Captured{}, err
+		}
+		data, content, stub, err = cleanLFS(f, before.Size, include, raw)
+		if !stub {
+			alternate = hex.EncodeToString(raw.Sum(nil))
+		}
+		if err != nil {
+			return Captured{}, fmt.Errorf("capture Git LFS file %q: %w", path, err)
+		}
+		o, err := parsePointer(data)
+		if err != nil {
+			return Captured{}, err
+		}
+		object = &o
 	} else {
 		data = make([]byte, before.Size)
 		if _, err := io.ReadFull(f, data); err != nil {
@@ -339,7 +399,7 @@ func (r *Repo) capture(path string, allowLink bool) (Captured, error) {
 	if err != nil {
 		return Captured{}, err
 	}
-	if int64(len(data)) != before.Size || !sameFile(&before, &after) {
+	if object == nil && int64(len(data)) != before.Size || !sameFile(&before, &after) {
 		return Captured{}, fmt.Errorf("%q changed during capture", path)
 	}
 	now, err := r.openFile(path, false, allowLink)
@@ -367,5 +427,20 @@ func (r *Repo) capture(path string, allowLink bool) (Captured, error) {
 	if err != nil {
 		return Captured{}, err
 	}
-	return Captured{Entry{mode, oid}, data, stamp(&current)}, nil
+	if include && object == nil {
+		content = data
+	}
+	return Captured{Entry: Entry{mode, oid}, Data: data, Identity: stamp(&current), LFS: object, Pointer: stub, Content: content, Alternate: alternate}, nil
+}
+
+// MoveCapture also identifies these bytes under the opposite tracking
+// rule. A rename from a tracked pattern to an ordinary path (or back)
+// must not break an existing claim or draft-origin check.
+func (r *Repo) MoveCapture(path string, allowLink bool) (Captured, error) {
+	f, err := r.capture(path, allowLink, false)
+	if err == nil && f.LFS == nil && len(f.Data) > 0 && f.Mode != "120000" {
+		o := LFSObject{fmt.Sprintf("%x", sha256.Sum256(f.Data)), int64(len(f.Data))}
+		f.Alternate, err = blobID(r.Format, o.pointer())
+	}
+	return f, err
 }

@@ -89,6 +89,26 @@ following and submodule pushes are disabled, and ATC checks the resulting
 remote ref. The operation neither opens a pull request nor moves the live
 branch. Reconcile the live base separately after the change lands.
 
+## Git LFS delivery
+
+Review `lfs_objects` in the export and publication plans. Each entry
+gives the SHA-256 and size. The list covers the base and every exported
+task tip, including earlier public steps superseded later in a stack.
+Intermediate versions confined to private checkpoints stay private.
+
+Export verifies the content and copies approved payloads into the ordinary
+LFS cache before creating the linked checkout. It checks expanded files
+and pointer blobs separately. Publication verifies the ordinary cache and
+uses Git LFS to upload the approved object IDs to the named remote before
+pushing the ref. Review the project's LFS endpoint, including any
+`.lfsconfig`, and any lock policy. The normal Git pre-push hook still runs.
+
+An upload and a Git ref update are separate operations. A failed upload
+stops the ref update. A rejected push can leave media on the server.
+Inspect the remote and the journal with `atc recover --preview` before
+considering another publication. Never infer from an unchanged ref that
+the server received no objects.
+
 ## Interruptions and policy limits
 
 - Inspect `atc recover --preview` after a lost reply. Keep the journal and
@@ -118,7 +138,8 @@ branch. Reconcile the live base separately after the change lands.
   are cleared. Commands use a five-minute per-process limit.
 - The export supports linear task stacks and regular file changes. The
   per-file capture limit is 64 MiB, with 128 MiB of changed file contents per
-  task. A tracked symlink that remains unchanged is checked as link text.
+  task. Only pointer bytes count toward these limits for LFS files.
+  A tracked symlink that remains unchanged is checked as link text.
   Use regular files for the inspected Git hooks. Relative Git hooks must be
   present with identical bytes and modes across
   the live checkout, base and all exported steps. Commit-message rewrites

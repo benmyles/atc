@@ -1,0 +1,170 @@
+package clients
+
+import (
+	"slices"
+	"strings"
+)
+
+func readOnly(name string, args []string) bool {
+	if name == "git-lfs" {
+		return lfsRead(args)
+	}
+	return gitRead(args)
+}
+
+// Only recognize built-in inspection forms. Unknown commands may be
+// aliases, external helpers or future writes. No Git process runs here.
+func gitRead(args []string) bool {
+	for len(args) > 0 {
+		arg := args[0]
+		args = args[1:]
+		switch arg {
+		case "--version", "-v", "--help", "-h", "--exec-path", "--html-path", "--man-path", "--info-path":
+			return true
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env":
+			if len(args) == 0 {
+				return false
+			}
+			args = args[1:]
+			continue
+		case "-p", "--paginate", "-P", "--no-pager", "--no-optional-locks", "--no-replace-objects", "--no-lazy-fetch", "--bare", "--literal-pathspecs", "--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs":
+			continue
+		}
+		key, _, hasValue := strings.Cut(arg, "=")
+		if hasValue && slices.Contains([]string{"--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source", "--exec-path"}, key) || len(arg) > 2 && (strings.HasPrefix(arg, "-C") || strings.HasPrefix(arg, "-c")) {
+			continue
+		}
+		if writesOutput(args) {
+			return false
+		}
+		switch arg {
+		case "status", "diff", "diff-files", "diff-index", "diff-tree", "range-diff", "log", "shortlog", "show", "show-branch", "show-ref",
+			"rev-parse", "rev-list", "describe", "name-rev", "merge-base", "for-each-ref",
+			"ls-files", "ls-tree", "ls-remote", "cat-file", "grep", "blame", "annotate", "whatchanged", "cherry", "count-objects", "verify-commit", "verify-tag", "verify-pack",
+			"check-attr", "check-ignore", "check-mailmap", "check-ref-format", "get-tar-commit-id", "patch-id", "var", "version", "help":
+			return true
+		case "hash-object":
+			for _, flag := range args {
+				if flag == "--" {
+					break
+				}
+				if strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && strings.Contains(flag, "w") {
+					return false
+				}
+			}
+			return true
+		case "fsck", "fsck-objects":
+			return !slices.Contains(args, "--lost-found")
+		case "branch", "tag":
+			return listRefs(args)
+		case "config":
+			return configRead(args)
+		case "remote":
+			for len(args) > 0 && (args[0] == "-v" || args[0] == "--verbose") {
+				args = args[1:]
+			}
+			return len(args) == 0 || args[0] == "get-url" || args[0] == "show"
+		case "worktree":
+			return len(args) > 0 && args[0] == "list"
+		case "stash":
+			return len(args) > 0 && (args[0] == "list" || args[0] == "show")
+		case "reflog":
+			return len(args) == 0 || !slices.Contains([]string{"delete", "drop", "expire", "write"}, args[0]) && args[0] != ""
+		case "symbolic-ref":
+			for len(args) > 0 && slices.Contains([]string{"-q", "--quiet", "--short", "--no-recurse", "--recurse"}, args[0]) {
+				args = args[1:]
+			}
+			return len(args) == 1 && args[0] != "" && !strings.HasPrefix(args[0], "-")
+		case "submodule":
+			return len(args) == 0 || args[0] == "status" || args[0] == "summary"
+		case "notes":
+			return len(args) == 0 || args[0] == "list" || args[0] == "show"
+		case "lfs":
+			return lfsRead(args)
+		}
+		return false
+	}
+	return false
+}
+
+func writesOutput(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--output" || strings.HasPrefix(a, "--output=") {
+			return true
+		}
+	}
+	return false
+}
+
+func lfsRead(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	switch args[0] {
+	case "version", "env", "help", "--version", "--help", "ls-files", "status", "locks", "pointer":
+		return true
+	case "track":
+		return len(args) == 1
+	case "logs":
+		return len(args) == 1 || args[1] == "last" || args[1] == "show"
+	}
+	return false
+}
+
+// A bare branch/tag name creates a ref. Explicit list mode accepts patterns,
+// and short options can be combined (e.g. branch -avv).
+func listRefs(args []string) bool {
+	listing := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		key, _, value := strings.Cut(a, "=")
+		switch key {
+		case "--list", "--show-current":
+			listing = true
+		case "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format":
+			if !value && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		case "--column", "--color", "--abbrev", "--all", "--remotes", "--verbose", "--no-color", "--no-column", "--no-abbrev", "--ignore-case", "--omit-empty":
+		case "--":
+			return listing || i == len(args)-1
+		default:
+			if strings.HasPrefix(a, "-") {
+				if len(a) < 2 || strings.Trim(a[1:], "arvl") != "" {
+					return false
+				}
+				listing = listing || strings.Contains(a, "l")
+			} else if !listing {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func configRead(args []string) bool {
+	for len(args) > 0 {
+		a := args[0]
+		args = args[1:]
+		switch a {
+		case "--list", "-l", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "list", "get":
+			return true
+		case "--local", "--global", "--system", "--worktree", "--includes", "--no-includes", "--show-origin", "--show-scope", "--name-only", "--null", "-z", "--bool", "--int", "--bool-or-int", "--path", "--fixed-value":
+			continue
+		case "--file", "-f", "--blob", "--type", "--default":
+			if len(args) == 0 {
+				return false
+			}
+			args = args[1:]
+			continue
+		}
+		if key, _, has := strings.Cut(a, "="); has && slices.Contains([]string{"--file", "--blob", "--type", "--default"}, key) {
+			continue
+		}
+		return len(args) == 0 && !strings.HasPrefix(a, "-") && strings.Contains(a, ".")
+	}
+	return false
+}

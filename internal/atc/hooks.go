@@ -22,7 +22,7 @@ func hook(o options) int {
 	var notices []string
 	if err == nil && ev.Kind != "other" {
 		if ev.Kind == "direct-git" {
-			err = conflict("use atc for version control in this checkout")
+			err = conflict("use atc for Git changes in this checkout. Only recognized read-only Git commands are allowed")
 		} else {
 			var a *App
 			a, err = discover(first(ev.Cwd, "."))

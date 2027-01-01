@@ -138,7 +138,27 @@ func (j *job) fetch() error {
 		}
 	}
 	sort.Strings(j.paths)
-	return j.attributes()
+	if err = j.attributes(); err != nil {
+		return err
+	}
+	if len(j.lfs) > 0 {
+		j.lfsPath, _ = executable("git-lfs", env["PATH"], j.req.Root)
+	}
+	if j.lfsPath != "" {
+		// Skip smudging and network access. Hydration always uses the
+		// retained object. A clean filter lets checks inspect Git diffs.
+		if _, err = j.git(nil, "config", "--local", "core.hooksPath", "/dev/null"); err != nil {
+			return err
+		}
+		if _, err = j.git(nil, "config", "--local", "lfs.storage", filepath.Join(j.home, "tmp", "lfs")); err != nil {
+			return err
+		}
+		// Git interprets clean drivers as shell snippets. Quote the exact
+		// executable from the sanitized PATH, including embedded quotes.
+		driver := "'" + strings.ReplaceAll(j.lfsPath, "'", "'\\''") + "' clean -- %f"
+		_, err = j.git(nil, "config", "--local", "filter.lfs.clean", driver)
+	}
+	return err
 }
 
 // A reviewed checkpoint may have added new attribute rules. Check this
@@ -148,30 +168,17 @@ func (j *job) attributes() error {
 		return nil
 	}
 	names := []byte(strings.Join(j.paths, "\x00") + "\x00")
-	attrs := []string{"filter", "ident", "working-tree-encoding", "text", "eol", "crlf"}
 	args := []string{"check-attr", "--source=" + j.req.Commit, "-z", "--stdin"}
-	data, err := j.git(names, append(args, attrs...)...)
+	data, err := j.git(names, append(args, gitstore.ConversionAttributes()...)...)
 	if err != nil {
 		return err
 	}
-	for _, path := range j.paths {
-		for _, attr := range attrs {
-			key, rest, _ := bytes.Cut(data, []byte{0})
-			name, rest, _ := bytes.Cut(rest, []byte{0})
-			value, rest, ok := bytes.Cut(rest, []byte{0})
-			if !ok || string(key) != path || string(name) != attr {
-				return errors.New("incomplete private Git attribute report")
-			}
-			if string(value) != "unspecified" && string(value) != "unset" {
-				return fmt.Errorf("unsupported Git attribute %s on %q", attr, path)
-			}
-			data = rest
-		}
+	tracked, err := gitstore.ParseAttributes(data, j.paths, true)
+	if err != nil {
+		return err
 	}
-	if len(data) != 0 {
-		return errors.New("unexpected private Git attributes")
-	}
-	return nil
+	j.lfs, err = gitstore.ReadLFSPointers(j.req.Format, j.files, tracked, j.git)
+	return err
 }
 
 // Keep tracked paths from the current index until Git switches commits.
@@ -245,6 +252,20 @@ func (j *job) checkout() error {
 	if string(head) != j.req.Commit+"\n" {
 		return errors.New("private HEAD is not detached at requested commit")
 	}
+	projection := gitstore.Repo{Root: j.repo, Format: j.req.Format, Store: j.req.Store}
+	for path, o := range j.lfs {
+		if err = j.ctx.Err(); err != nil {
+			return err
+		}
+		if err = projection.Hydrate(path, j.files[path], o); err != nil {
+			return err
+		}
+	}
+	if j.lfsPath != "" {
+		if _, err = j.git(nil, "update-index", "--refresh"); err != nil {
+			return fmt.Errorf("refresh Git LFS index: %w", err)
+		}
+	}
 	j.slot.Revision = j.req.Commit
 	j.slot.Metadata, err = metadata(j.repo)
 	if err != nil {
@@ -282,11 +303,12 @@ func (j *job) validateSources() error {
 				return err
 			}
 		} else {
-			actual, err := projection.Capture(path)
+			_, lfs := j.lfs[path]
+			actual, err := projection.CaptureAs(path, lfs)
 			if err != nil {
 				return err
 			}
-			if actual.Entry != want {
+			if actual.Entry != want || actual.Pointer {
 				return fmt.Errorf("verification input changed: %q", path)
 			}
 			identity = actual.Identity

@@ -3,6 +3,7 @@ package delivery
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os/exec"
 	"path/filepath"
@@ -15,15 +16,16 @@ import (
 // PublishPlan binds an independently approved remote operation to an ordinary
 // export and the observed remote tip. Expected is empty only for branch creation.
 type PublishPlan struct {
-	ID             string `json:"id"`
-	ExportID       string `json:"export_id"`
-	Remote         string `json:"remote"`
-	EndpointDigest string `json:"endpoint_digest"`
-	Branch         string `json:"branch"`
-	Expected       string `json:"expected"`
-	Commit         string `json:"commit"`
-	Tree           string `json:"tree"`
-	Policy         Policy `json:"policy"`
+	ID             string               `json:"id"`
+	ExportID       string               `json:"export_id"`
+	Remote         string               `json:"remote"`
+	EndpointDigest string               `json:"endpoint_digest"`
+	Branch         string               `json:"branch"`
+	Expected       string               `json:"expected"`
+	Commit         string               `json:"commit"`
+	Tree           string               `json:"tree"`
+	Policy         Policy               `json:"policy"`
+	LFS            []gitstore.LFSObject `json:"lfs_objects,omitempty"`
 }
 
 type Published struct {
@@ -114,6 +116,41 @@ func (g git) remoteTip(remote, branch string) (string, error) {
 	return oid, nil
 }
 
+func publicationMedia(e Exported) ([]gitstore.LFSObject, error) {
+	work, err := gitstore.Discover(e.Destination)
+	if err != nil {
+		return nil, err
+	}
+	work.Store = work.Root
+	objects, err := mediaFor(work, append([]string{e.Base}, e.Commits...))
+	if err != nil || len(objects) == 0 {
+		return objects, err
+	}
+	if _, err := exec.LookPath("git-lfs"); err != nil {
+		return nil, errors.New("install Git LFS before publishing this export")
+	}
+	storage, err := work.LFSStorage()
+	if err != nil {
+		return nil, err
+	}
+	for _, o := range objects {
+		if err = o.WriteTo(storage, io.Discard); err != nil {
+			return nil, fmt.Errorf("verify Git LFS object %s before publishing: %w", o.OID, err)
+		}
+	}
+	// Git LFS reads this file even if ignored. Only the reviewed version
+	// may configure an endpoint outside the ordinary Git policy digest.
+	config, err := work.Entries(e.Commit, []string{".lfsconfig"})
+	if err != nil {
+		return nil, err
+	}
+	actual, err := work.CaptureAs(".lfsconfig", false)
+	if err != nil || actual.Entry != config[".lfsconfig"] {
+		return nil, errors.New("unexpected Git LFS configuration in export checkout")
+	}
+	return objects, nil
+}
+
 func PreviewPublish(e Exported, remote, branch string) (PublishPlan, error) {
 	p := PublishPlan{Remote: remote, Branch: branch, ExportID: e.PlanID, Commit: e.Commit, Tree: e.Tree}
 	if err := InspectExport(e); err != nil {
@@ -129,6 +166,10 @@ func PreviewPublish(e Exported, remote, branch string) (PublishPlan, error) {
 		return p, err
 	}
 	p.Policy, err = g.policy()
+	if err != nil {
+		return p, err
+	}
+	p.LFS, err = publicationMedia(e)
 	if err != nil {
 		return p, err
 	}
@@ -232,6 +273,31 @@ func PublishChecked(e Exported, remote, branch, approval string, check func() er
 	}
 	if err := g.unchanged(p.Policy); err != nil {
 		return result, err
+	}
+	if len(p.LFS) > 0 {
+		// A missing or customized pre-push hook must never leave a public
+		// pointer dangling. Upload only explicitly approved object IDs.
+		var ids strings.Builder
+		for _, o := range p.LFS {
+			ids.WriteString(o.OID + "\n")
+		}
+		if _, err = g.run(ids.String(), "lfs", "push", "--object-id", "--stdin", p.Remote); err != nil {
+			return result, fmt.Errorf("%w: Git LFS upload failed before the ref update: %v", ErrPublishUncertain, err)
+		}
+		if err = InspectExport(e); err == nil && check != nil {
+			err = check()
+		}
+		if err == nil {
+			err = g.unchanged(p.Policy)
+		}
+		if err == nil {
+			if endpoint, e := g.endpoint(remote); e != nil || endpoint != p.EndpointDigest {
+				err = errors.New("remote endpoint changed")
+			}
+		}
+		if err != nil {
+			return result, fmt.Errorf("%w: Git LFS upload completed but ref update stopped: %v", ErrPublishUncertain, err)
+		}
 	}
 	_, err = g.read("push", "--atomic", "--no-follow-tags", "--recurse-submodules=no",
 		"--force-with-lease="+ref+":"+p.Expected, "--", p.Remote, p.Commit+":"+ref)

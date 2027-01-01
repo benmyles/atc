@@ -39,15 +39,16 @@ type Change struct {
 
 type ExportPlan struct {
 	ExportSpec
-	ID             string   `json:"id"`
-	RootIdentity   string   `json:"root_identity"`
-	HeadRef        string   `json:"head_ref"`
-	Index          string   `json:"index"`
-	Format         string   `json:"format"`
-	ParentIdentity string   `json:"parent_identity"`
-	StoreIdentity  string   `json:"store_identity"`
-	Policy         Policy   `json:"policy"`
-	Changes        []Change `json:"changes"`
+	ID             string               `json:"id"`
+	RootIdentity   string               `json:"root_identity"`
+	HeadRef        string               `json:"head_ref"`
+	Index          string               `json:"index"`
+	Format         string               `json:"format"`
+	ParentIdentity string               `json:"parent_identity"`
+	StoreIdentity  string               `json:"store_identity"`
+	Policy         Policy               `json:"policy"`
+	Changes        []Change             `json:"changes"`
+	LFS            []gitstore.LFSObject `json:"lfs_objects,omitempty"`
 }
 
 // Exported identifies only the ordinary worktree and its ordinary commits.
@@ -221,6 +222,14 @@ func PreviewExport(spec ExportSpec) (ExportPlan, error) {
 		p.Changes = append(p.Changes, Change{Task: step.Task, Tree: tree, Paths: paths})
 		previous = step.Tip
 	}
+	revisions := []string{p.Base}
+	for _, step := range p.Steps {
+		revisions = append(revisions, step.Tip)
+	}
+	p.LFS, err = mediaFor(r, revisions)
+	if err != nil {
+		return p, err
+	}
 	if err := g.relativeHooks(r, p.Base, p.Steps); err != nil {
 		return p, err
 	}
@@ -229,6 +238,46 @@ func PreviewExport(spec ExportSpec) (ExportPlan, error) {
 	}
 	p.ID = fingerprint(p)
 	return p, nil
+}
+
+// Include the base and every public step, including payloads superseded
+// by a later step. Intermediate private checkpoints never enter the list.
+func mediaFor(repo *gitstore.Repo, revisions []string) ([]gitstore.LFSObject, error) {
+	seen := map[string]bool{}
+	var objects []gitstore.LFSObject
+	for _, rev := range revisions {
+		files, err := repo.LFSObjects(rev)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range files {
+			if !seen[o.OID] {
+				objects = append(objects, o)
+				seen[o.OID] = true
+			}
+		}
+	}
+	slices.SortFunc(objects, func(a, b gitstore.LFSObject) int { return strings.Compare(a.OID, b.OID) })
+	return objects, nil
+}
+
+func hydrate(private, work *gitstore.Repo, rev string) error {
+	objects, err := private.LFSObjects(rev)
+	if err != nil || len(objects) == 0 {
+		return err
+	}
+	entries, err := private.Entries(rev, nil)
+	if err != nil {
+		return err
+	}
+	dst := *work
+	dst.Store = private.Store
+	for path, o := range objects {
+		if err = dst.Hydrate(path, entries[path], o); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Only reviewed file blobs cross the boundary. In particular we never fetch a
@@ -273,6 +322,9 @@ func stage(private, work *gitstore.Repo, parent string, step Step, change Change
 	if index, err := g.read("write-tree"); err != nil || index != tree {
 		return errors.New("staged tree differs from the approved task")
 	}
+	if err = hydrate(private, work, step.Tip); err != nil {
+		return err
+	}
 	return projection(work, tree)
 }
 
@@ -285,8 +337,23 @@ func projection(work *gitstore.Repo, revision string) error {
 	if err != nil {
 		return err
 	}
+	objects, err := ordinary.LFSObjects(revision)
+	if err != nil {
+		return err
+	}
 	for path, want := range entries {
-		got, err := work.LiveEntry(path)
+		var got gitstore.Entry
+		if want.Mode == "120000" {
+			got, err = work.LiveEntry(path)
+		} else {
+			_, lfs := objects[path]
+			var f gitstore.Captured
+			f, err = work.CaptureAs(path, lfs)
+			if f.Pointer {
+				return fmt.Errorf("unhydrated Git LFS file at %q", path)
+			}
+			got = f.Entry
+		}
 		if err != nil {
 			return err
 		}
@@ -414,6 +481,25 @@ func ExportChecked(spec ExportSpec, approval string, check func() error) (Export
 			return e, err
 		}
 	}
+	if len(p.LFS) > 0 {
+		storage, err := r.LFSStorage()
+		if err != nil {
+			return e, err
+		}
+		for _, o := range p.LFS {
+			if err = r.ExportLFS(storage, o); err != nil {
+				return e, fmt.Errorf("copy reviewed Git LFS object: %w", err)
+			}
+		}
+		if err = p.checkBase(); err != nil {
+			return e, err
+		}
+		if check != nil {
+			if err = check(); err != nil {
+				return e, err
+			}
+		}
+	}
 	if err := os.Mkdir(p.Destination, 0700); err != nil {
 		return e, err
 	}
@@ -438,6 +524,16 @@ func ExportChecked(spec ExportSpec, approval string, check func() error) (Export
 	}
 	if err := g.unchanged(p.Policy); err != nil {
 		return e, err
+	}
+	if err := hydrate(r, work, p.Base); err != nil {
+		return e, err
+	}
+	// With skip-smudge Git cached the pointer's stat data during checkout.
+	// Refresh only the new linked index before asking read-tree to switch.
+	if len(p.LFS) > 0 {
+		if _, err = g.read("update-index", "--refresh"); err != nil {
+			return e, fmt.Errorf("refresh Git LFS checkout: %w", err)
+		}
 	}
 	if err := clean(work, p.Base); err != nil {
 		return e, err

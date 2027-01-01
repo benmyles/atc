@@ -75,7 +75,7 @@ func (f *fixture) change(name string) Change {
 	f.t.Helper()
 	orig, err := f.r.Capture(name)
 	must(f.t, err)
-	return Change{name, orig, f.next}
+	return Change{Path: name, Before: orig, After: f.next}
 }
 func (f *fixture) group(prefix string) []Change {
 	f.write(prefix+"/a-update", original)

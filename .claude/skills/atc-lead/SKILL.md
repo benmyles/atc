@@ -5,10 +5,17 @@ description: Coordinate an ATC project across workers, review dependencies and h
 
 # Coordinating a shared checkout
 
-Use `atc` for all version-control actions. Inspect `atc doctor` and
+Use `atc` for history changes, recovery and delivery. Inspect `atc doctor` and
 `atc status`. Initialize with `atc init` if needed. Project commands need
 a reviewed, trusted configuration. Leave client trust and publication
 under the user's control.
+
+The shell hooks permit common read-only Git commands. Those show ordinary
+Git state. Review private history and exclusions with ATC. For Git LFS,
+check `git_lfs` in `atc doctor --json`. Keep the private media directory
+in backups. Review the object IDs and sizes in `lfs_objects` for export
+and publication. Upload can succeed even if the ref update fails. Inspect
+`atc recover --preview` before considering a new attempt.
 
 Assign stable tasks by reviewable outcome. For tightly coupled work,
 use one task with collaborators and divide responsibility by file.

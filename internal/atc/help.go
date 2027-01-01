@@ -83,7 +83,7 @@ const approvalHelp = "Review --preview --json first. PLAN is its full 64-charact
 
 var commandHelp = map[string]helpEntry{
 	"version": {"version", "Print the installed CLI version."},
-	"doctor":  {"doctor", "Check Git, checkout state and configuration. Inspect the policy before authorizing project commands."},
+	"doctor":  {"doctor", "Check Git, Git LFS media, checkout state and configuration. Inspect the policy before authorizing project commands."},
 	"init":    {"init [--trust]", "Import this checkout privately. Use --trust only for a policy you have reviewed."},
 	"trust":   {"trust --digest HASH", "Authorize the exact reviewed atc.toml digest reported by atc doctor."},
 	"upgrade": {"upgrade", "Upgrade the initialized project's local state after installing a new ATC binary."},
@@ -104,7 +104,7 @@ var commandHelp = map[string]helpEntry{
 	"task ask":    {"task ask ID TEXT", "Blocks work on this task until task answer ID TEXT. Use task note ID TEXT for a nonblocking question or update."},
 	"task answer": {"task answer ID TEXT", "Resolve the task's open question. Use task note ID TEXT for a routine reply."},
 	"start":       {"start TASK [--new] [--client NAME]", "Example   atc --as W1 start 2\nSee your session, claims, drafts and next steps. Keep using --as W1. For an explicit binding, pass --session ID.\nRead drafts marked for review before claim --review. Release active claims before changing tasks or using --new."},
-	"read":        {"read FILE", "Read one file and record its version. A missing file gives an absence notice on stderr or absent=true in JSON. An empty file prints no bytes. Non-UTF-8 files use content_base64 in JSON. Repeat for each path before reclaiming a reviewed draft."},
+	"read":        {"read FILE", "Read one file and record its version. A missing file gives an absence notice on stderr or absent=true in JSON. An empty file prints no bytes. Non-UTF-8 files use content_base64 in JSON. Git LFS files over 64 MiB return the pointer or content_omitted=true with lfs metadata in JSON. Repeat for each path before reclaiming a reviewed draft."},
 	"claim": {"claim [--review] [--generation N] [FILE...] [--resource NAME]",
 		"Example   atc --as W1 claim src/main.go src/main_test.go\n" +
 			"Reserve exact files together before editing, including both ends of moves. Name new files before creating them.\n" +
@@ -156,8 +156,8 @@ var commandHelp = map[string]helpEntry{
 	"review":    {"review [--task ID]", "Review recorded task contributions and applicability. Use diff --mine to see your live edits."},
 	"events":    {"events [--after SEQ] [--limit N] [--watch]", "Read the event stream after a sequence number. If more is true, continue with --after and the returned after cursor. --watch continues until interrupted."},
 	"inbox":     {"inbox [--after SEQ] [--limit N] | inbox --ack SEQ", "Read unread notices for your worker label. If more is true, pass after as --after SEQ. Acknowledge one notice explicitly after handling it."},
-	"export":    {"export --task ID [--dest PATH] [--branch NAME] (--preview | --apply PLAN) [--request-id ID]", "Create a separate local review checkout with authorization. " + approvalHelp},
-	"publish":   {"publish (--task ID | --export ID) [--remote NAME] [--branch NAME] (--preview | --apply PLAN) [--request-id ID]", "Publication requires explicit authorization for the remote and branch. " + approvalHelp},
+	"export":    {"export --task ID [--dest PATH] [--branch NAME] (--preview | --apply PLAN) [--request-id ID]", "Create a separate local review checkout with authorization. Review lfs_objects copied to the ordinary Git LFS cache. " + approvalHelp},
+	"publish":   {"publish (--task ID | --export ID) [--remote NAME] [--branch NAME] (--preview | --apply PLAN) [--request-id ID]", "Publication requires explicit authorization for the remote and branch. Review lfs_objects uploaded before the ref update. " + approvalHelp},
 	"hooks":     {"hooks HOST", "Print project hooks for review. See atc help add to configure a project."},
 	"install":   {"install", "Install the personal atc-setup skill for Codex, Claude Code, Droid and Antigravity. Works outside a project. See atc help setup. For project hooks use atc add HOST. The older install HOST spelling still works."},
 	"uninstall": {"uninstall [--keep-binary]", "Remove user-level ATC skills and matching standalone hooks, then this atc executable. Use --keep-binary for package-managed installs. Project files, history and drafts are preserved. The older uninstall HOST spelling is a project-only alias for remove HOST."},

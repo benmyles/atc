@@ -82,6 +82,8 @@ func (c command) run(args ...string) ([]byte, error) {
 		flags = append(flags, "-c", "core.autocrlf=false")
 	}
 	if args[0] == "status" {
+		// Never execute an LFS process or populate the live media cache.
+		flags = append(flags, "-c", "filter.lfs.clean=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false")
 		// ATC's snapshots compare executable bits and file versions.
 		// Do not let a checkout's relaxed stat settings omit candidates
 		// from import, live diffs or reconciliation.

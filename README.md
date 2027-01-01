@@ -2,7 +2,7 @@
 
 A local coordinator for coding agents working in one checkout. Agents use `atc` to claim files, record checkpoints and run checks. ATC uses native Git for history and SQLite for coordination.
 
-**Linux release candidate 0.2.3** · The CLI implements a shared worker checkout,
+**Linux release candidate 0.2.4** · The CLI implements a shared worker checkout,
 private task histories, reviewed one-parent stacks and one supervised
 verification slot. Start with the [engineering report](docs/report.md)
 for results and limitations. The [six-hour bug hunt](docs/bug-hunt.md)
@@ -15,11 +15,16 @@ The [ten-run study](docs/study.csv) is closed. Both ripgrep ports passed
 The full study is inconclusive. Releases from 0.2.1 onward followed the
 last live run and have separate local validation.
 
+Version 0.2.4 supports [Git LFS](docs/operator.md#git-lfs) in private
+history, verification, restore and delivery. ATC hooks now allow
+[read-only Git commands](docs/clients.md#read-only-git-commands).
+
 ## Try it locally
 
 Build with Go 1.25 or later, CGO, a C compiler and Git with `--attr-source`,
 `merge-tree --write-tree` and `check-attr --source`. The SQLite
 driver includes SQLite. Python 3.12+ runs the disposable example.
+Install Git LFS for projects that use it and to run the interoperability tests.
 
 ```sh
 make build

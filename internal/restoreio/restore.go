@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -48,7 +49,7 @@ func (j *journal) prepare(i int, c Change, started bool) (step, error) {
 		if started {
 			return item, errors.New("missing restore precondition record")
 		}
-		old, err := capture(j.repo, c.Path)
+		old, err := c.capture(j.repo, c.Path)
 		if err != nil {
 			return item, err
 		}
@@ -71,15 +72,21 @@ func (j *journal) prepare(i int, c Change, started bool) (step, error) {
 		}
 		s.Path, s.OriginalParent = c.Path, a
 		if c.After.OID != "" {
-			data, err := j.repo.Blob(c.After.OID)
+			s.Payload, err = create(j.fd, "payload-", mode, func(w io.Writer) error {
+				if c.LFS != nil {
+					return j.repo.WriteLFS(*c.LFS, w)
+				}
+				data, err := j.repo.Blob(c.After.OID)
+				if err != nil {
+					return err
+				}
+				_, err = w.Write(data)
+				return err
+			})
 			if err != nil {
 				return item, err
 			}
-			s.Payload, err = create(j.fd, "payload-", mode, data)
-			if err != nil {
-				return item, err
-			}
-			s.Target, err = capture(&j.private, s.Payload)
+			s.Target, err = c.capture(&j.private, s.Payload)
 			if err != nil {
 				return item, err
 			}
@@ -88,7 +95,7 @@ func (j *journal) prepare(i int, c Change, started bool) (step, error) {
 			rand.Read(nonce[:])
 			s.Payload = "payload-" + hex.EncodeToString(nonce[:])
 		}
-		if s.Target.Entry != c.After {
+		if s.Target.Entry != c.After || s.Target.Pointer {
 			return item, errors.New("staged entry differs from restore plan")
 		}
 		if err = j.save(name, s); err != nil {
@@ -140,11 +147,11 @@ func (j *journal) observe(s step) (pair, error) {
 		return got, errors.New("active restore parent changed")
 	}
 	got.Parent = pos
-	got.Private, err = capture(&j.private, s.stage.Payload)
+	got.Private, err = s.change.capture(&j.private, s.stage.Payload)
 	if err != nil {
 		return got, err
 	}
-	got.Live, err = capture(j.repo, s.change.Path)
+	got.Live, err = s.change.capture(j.repo, s.change.Path)
 	return got, err
 }
 

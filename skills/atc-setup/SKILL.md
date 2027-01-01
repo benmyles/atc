@@ -30,6 +30,13 @@ and any staged, unstaged or untracked user work.
   If state needs upgrade, recovery or reconciliation, preserve it and
   explain the indicated next step before attempting changes.
 
+For a Git LFS project, inspect `git_lfs` in the doctor report and check
+the versioned tracking rules. Standard v1 pointers require matching local
+objects or expanded files. ATC imports media offline. Preserve edits
+and report missing objects for retrieval from the authorized remote
+or a backup. Include private LFS media in space and backup planning.
+Shell hooks permit common read-only Git inspection. Use ATC for changes.
+
 ## Configure the checks
 
 For a fresh project, create `atc.toml` in the root when you can identify

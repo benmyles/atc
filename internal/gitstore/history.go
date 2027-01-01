@@ -65,12 +65,20 @@ func (r *Repo) Pin(oid string) error {
 	if err := r.reachable([]string{oid}); err != nil {
 		return fmt.Errorf("cannot pin incomplete private revision: %w", err)
 	}
-	_, err := cmd.run("update-ref", "--no-deref", pinRef(oid), oid, strings.Repeat("0", len(oid)))
+	objects, err := r.LFSObjects(oid)
+	if err != nil {
+		return err
+	}
+	if err := r.verifyObjects(objects, map[LFSObject]bool{}); err != nil {
+		return err
+	}
+	_, err = cmd.run("update-ref", "--no-deref", pinRef(oid), oid, strings.Repeat("0", len(oid)))
 	info, verify := r.directPins([]string{oid})
 	if verify != nil || !info[oid] {
 		return fmt.Errorf("cannot retain private revision %s: %w", oid,
 			errors.Join(err, verify, errors.New("missing or mismatched private pin")))
 	}
+	r.cacheMediaList(oid, objects)
 	return nil
 }
 
@@ -111,6 +119,9 @@ func (r *Repo) Verify(oid string) error {
 		return err
 	}
 	if len(broken) != 0 {
+		if err := r.verifyMedia(oid, map[LFSObject]bool{}); errors.Is(err, errMissingMedia) {
+			return err
+		}
 		return fmt.Errorf("missing, mismatched or incomplete private pin %s", oid)
 	}
 	return nil
@@ -138,6 +149,28 @@ func (r *Repo) AuditPins(oids []string) ([]string, error) {
 	if err := r.auditBatch(ids, &broken); err != nil {
 		return nil, err
 	}
+	verified := map[LFSObject]bool{}
+	missing := map[string]bool{}
+	for _, oid := range broken {
+		missing[oid] = true
+	}
+	for _, oid := range ids {
+		if missing[oid] {
+			continue
+		}
+		objects, ok := r.cachedMediaList(oid)
+		if !ok {
+			var err error
+			objects, err = r.LFSObjects(oid)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := r.verifyObjects(objects, verified); err != nil {
+			broken = append(broken, oid)
+		}
+	}
+	sort.Strings(broken)
 	return broken, nil
 }
 
@@ -186,6 +219,16 @@ func (r *Repo) Fsck() error {
 	if err != nil {
 		return fmt.Errorf("private Git integrity check failed: %w", err)
 	}
+	refs, err := (command{dir: r.Store}).line("for-each-ref", "--format=%(objectname)", "refs/atc/pins/")
+	if err != nil {
+		return err
+	}
+	verified := map[LFSObject]bool{}
+	for _, oid := range strings.Fields(refs) {
+		if err = r.verifyMedia(oid, verified); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -233,7 +276,7 @@ func (r *Repo) orderedSelection(selection map[string]Captured, preview bool) ([]
 		}
 		switch c.Mode {
 		case "":
-			if c.OID != "" || len(c.Data) != 0 {
+			if c.OID != "" || len(c.Data) != 0 || c.LFS != nil {
 				return nil, fmt.Errorf("invalid absent entry for %q", path)
 			}
 		case "120000":
@@ -244,6 +287,9 @@ func (r *Repo) orderedSelection(selection map[string]Captured, preview bool) ([]
 		case "100644", "100755":
 			if len(c.Data) > maxFile {
 				return nil, fmt.Errorf("capture too large for %q", path)
+			}
+			if c.LFS != nil && (!c.LFS.valid() || !bytes.Equal(c.Data, c.LFS.pointer())) {
+				return nil, fmt.Errorf("Git LFS pointer differs from reviewed object for %q", path)
 			}
 			oid, err := blobID(r.Format, c.Data)
 			if err != nil || oid != c.OID {
@@ -379,6 +425,13 @@ func (r *Repo) Commit(parent string, selection map[string]Captured, message stri
 	tree, err := r.writeTree(parent, selection, false)
 	if err != nil {
 		return "", err
+	}
+	for path, c := range selection {
+		if c.LFS != nil && c.Identity != "" {
+			if err := r.retainLFS(r, path, *c.LFS, c.Identity, c.Pointer); err != nil {
+				return "", err
+			}
+		}
 	}
 	return r.commit(tree, message, parent)
 }

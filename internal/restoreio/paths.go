@@ -107,8 +107,16 @@ func permissions(parent int, c Change) (uint32, error) {
 	return mode, nil
 }
 
-func capture(r *gitstore.Repo, path string) (gitstore.Captured, error) {
-	f, err := r.Capture(path)
+// The two inodes exchange names. Use the reviewed conversions on either
+// side even if another step has already restored .gitattributes.
+func (c Change) capture(r *gitstore.Repo, path string) (gitstore.Captured, error) {
+	before, after := c.Before.LFS != nil, c.LFS != nil
+	f, err := r.CaptureAs(path, before)
+	// A rule change can leave the raw contents identical. Only the
+	// original inode may use the original rule in that case.
+	if before != after && (err != nil || !moved(c.Before, f)) {
+		f, err = r.CaptureAs(path, after)
+	}
 	f.Data = nil
 	return f, err
 }

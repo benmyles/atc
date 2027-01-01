@@ -5,8 +5,10 @@ description: Edit, verify, checkpoint or hand off an assigned ATC task in a shar
 
 # Working on one ATC task
 
-Use `atc` for every version-control action, including inspection and
-recovery. Edit the live files with normal tools. Replace W1 and 12 with
+Use `atc` for ownership, private history, changes and recovery.
+Shell hooks permit common read-only Git commands where project rules
+allow them. Ordinary Git cannot show your private checkpoints.
+Edit the live files with normal tools. Replace W1 and 12 with
 your label and task ID. Start in a standalone command so the client can
 bind your session. Keep the literal label on subsequent commands.
 Use `atc --as W1 next --mine` for your next step.
@@ -28,6 +30,13 @@ for updates or questions. Add `--to W2` for one worker. `task ask` pauses
 the whole task until someone answers.
 If `inbox --json` returns `more`, continue with `inbox --after SEQ`
 using the returned `after`. Use `inbox --ack SEQ` for a handled notice.
+
+For Git LFS, edit the expanded asset. A small text pointer may mean the
+payload still needs to be fetched. Check with the lead before replacing
+it. Claim tracking rules and every file being converted together.
+`atc diff` shows pointers. Review the asset itself and its SHA-256 and
+size. Above 64 MiB, `atc read` records the version and returns a pointer
+or `content_omitted` with LFS metadata in JSON.
 
 On a stale read, use `atc --as W1 read FILE` on each changed path. Review
 the current bytes, then retry the whole claim group before editing.

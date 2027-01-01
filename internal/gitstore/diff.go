@@ -75,10 +75,14 @@ func (r *Repo) liveDiff(from string, paths []string, stat bool) (string, error) 
 	if err != nil {
 		return "", err
 	}
+	live, err := r.LiveView(paths)
+	if err != nil {
+		return "", err
+	}
 	selection := make(map[string]Captured)
 	total := 0
 	for _, path := range paths {
-		f, err := r.capture(path, true)
+		f, err := live.capture(path, true, false)
 		if err != nil {
 			return "", err
 		}
@@ -156,14 +160,57 @@ func (r *Repo) Validate(from, to string, selection map[string]Captured) error {
 	// A new rule may become active only after composition with another
 	// task's files. Check the resulting projection, never the live rules.
 	paths := make([]string, 0, len(selection))
+	all := false
 	for path := range selection {
 		if filepath.Base(path) == ".gitattributes" {
-			return r.checkRevision(r.Store, to)
+			all = true
 		}
 		paths = append(paths, path)
 	}
+	if all {
+		old, err := r.LFSObjects(from)
+		if err != nil {
+			return err
+		}
+		next, err := r.LFSObjects(to)
+		if err != nil {
+			return err
+		}
+		for path := range old {
+			if _, ok := next[path]; !ok {
+				if _, selected := selection[path]; !selected {
+					return fmt.Errorf("removing Git LFS tracking requires selecting %q", path)
+				}
+			}
+		}
+		for path := range next {
+			if _, ok := old[path]; !ok {
+				if _, selected := selection[path]; !selected {
+					return fmt.Errorf("adding Git LFS tracking requires selecting %q", path)
+				}
+			}
+		}
+	}
 	sort.Strings(paths)
-	return checkAttributes(r.Store, to, paths)
+	tracked, err := attributes(r.Store, to, paths, true)
+	if err != nil {
+		return err
+	}
+	for path, f := range selection {
+		if f.OID == "" {
+			continue
+		}
+		if f.LFS != nil && !tracked[path] {
+			return fmt.Errorf("Git LFS tracking for %q differs from the proposed tree. Include the matching .gitattributes or stack on its task", path)
+		}
+		if tracked[path] && f.LFS == nil {
+			// Restacks supply entries without capture data.
+			if _, err := lfsPointers(r.Store, r.Format, map[string]Entry{path: f.Entry}, map[string]bool{path: true}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Repo) validateDelta(from, to string, selection map[string]Captured) error {

@@ -30,6 +30,7 @@ type Change struct {
 	Path   string
 	Before gitstore.Captured
 	After  gitstore.Entry
+	LFS    *gitstore.LFSObject `json:",omitempty"`
 }
 
 type directory struct {
@@ -177,7 +178,7 @@ func (j *journal) checkDir() error {
 	return checkPrivate(fd)
 }
 
-func create(fd int, prefix string, mode uint32, data []byte) (string, error) {
+func create(fd int, prefix string, mode uint32, write func(io.Writer) error) (string, error) {
 	var b [16]byte
 	rand.Read(b[:])
 	name := prefix + hex.EncodeToString(b[:])
@@ -186,7 +187,7 @@ func create(fd int, prefix string, mode uint32, data []byte) (string, error) {
 		return "", err
 	}
 	f := os.NewFile(uintptr(dest), name)
-	_, err = f.Write(data)
+	err = write(f)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -204,7 +205,7 @@ func (j *journal) save(name string, v any) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := create(j.fd, "tmp-", 0600, data)
+	tmp, err := create(j.fd, "tmp-", 0600, func(w io.Writer) error { _, err := w.Write(data); return err })
 	if err != nil {
 		return err
 	}

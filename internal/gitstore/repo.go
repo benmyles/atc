@@ -22,6 +22,8 @@ type Repo struct {
 	Identity  string `json:"identity"`
 	Store     string `json:"store"`
 	rootID    string
+	liveLFS   map[string]bool
+	storage   string // Resolved once per import or checkout inspection.
 }
 
 func Version() (string, error) {
@@ -272,7 +274,7 @@ func (r *Repo) checkStore(export bool) error {
 		}
 	}
 	for _, name := range []string{"commondir", ".git", "shallow", "objects/info/alternates",
-		"objects/info/http-alternates", "info/grafts"} {
+		"objects/info/http-alternates", "info/grafts", "info/attributes"} {
 		if _, err := os.Lstat(filepath.Join(real, name)); !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("unexpected Git storage override %q", name)
 		}
@@ -374,8 +376,24 @@ func (r *Repo) Import(localDir, oid string) error {
 	}
 	// A live .git/info/attributes rule can mask filters defined by committed
 	// files. Check the source independently as the private checkout sees it.
-	if err := r.checkRevision(r.Store, oid); err != nil {
+	objects, err := r.LFSObjects(oid)
+	if err != nil {
 		return err
+	}
+	if len(objects) > 0 {
+		source, err := Discover(localDir)
+		if err != nil {
+			return err
+		}
+		source.storage, err = source.LFSStorage()
+		if err != nil {
+			return err
+		}
+		for path, o := range objects {
+			if err = r.retainLFS(source, path, o, "", false); err != nil {
+				return err
+			}
+		}
 	}
 	return r.Pin(oid)
 }

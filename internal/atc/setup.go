@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -433,12 +434,18 @@ func doctor(cwd string) (M, error) {
 	}
 	problems := []string{}
 	head, headRef, err := r.HeadState()
+	_, lfsErr := exec.LookPath("git-lfs")
+	lfs := M{"executable": lfsErr == nil}
+	m["git_lfs"] = lfs
 	if err == nil {
-		if e := r.CheckCheckout(head); e != nil {
+		objects, e := r.InspectCheckout(head)
+		if e != nil {
 			problems = append(problems, e.Error())
 		}
-	}
-	if err != nil {
+		if e == nil || objects != nil {
+			lfs["head_files"] = len(objects)
+		}
+	} else {
 		problems = append(problems, "missing or unreadable base: "+err.Error())
 	}
 	m["head"] = head
@@ -504,6 +511,8 @@ func doctor(cwd string) (M, error) {
 				problems = append(problems, e.Error())
 			} else if e = a.verifyCheckpointRows(s, true); e != nil {
 				problems = append(problems, e.Error())
+			} else if objects, err := r.LFSObjects(s.Integration); err == nil {
+				lfs["integration_files"] = len(objects)
 			}
 			if e = a.verifyReceiptRows(); e != nil {
 				problems = append(problems, e.Error())

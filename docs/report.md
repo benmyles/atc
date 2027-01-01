@@ -1,4 +1,4 @@
-# ATC 0.2.3 engineering report
+# ATC 0.2.4 engineering report
 
 **2027-01-01 UTC · Linux release candidate, SQLite schema 3**
 
@@ -8,7 +8,14 @@ does **not** establish a general productivity improvement.
 
 ## What shipped
 
-Version 0.2.3 adds a [personal setup skill](clients.md) to `make install`.
+Version 0.2.4 keeps [Git LFS payloads](operator.md#git-lfs) available to
+private checks and restores independently of the live cache. The
+[delivery plan](delivery.md#git-lfs-delivery) identifies payloads for
+local export and authorized upload. Shell hooks allow recognized
+[Git inspection commands](clients.md#read-only-git-commands). The
+database schema stays at 3.
+
+Version 0.2.3 added a [personal setup skill](clients.md) to `make install`.
 In a new agent session, say **“setup this project to use atc”**. The agent
 can initialize a checkout and configure meaningful checks while leaving
 trust to the user. `atc add` and `atc remove` manage project integrations.

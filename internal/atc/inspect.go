@@ -23,14 +23,15 @@ func display(s string) string {
 }
 
 type LiveChange struct {
-	Path     string         `json:"path"`
-	State    string         `json:"state"`
-	Task     int            `json:"task,omitempty"`
-	Worker   string         `json:"worker,omitempty"`
-	Review   bool           `json:"needs_review"`
-	Expected gitstore.Entry `json:"expected"`
-	Current  gitstore.Entry `json:"current"`
-	Error    string         `json:"error,omitempty"`
+	alternate string
+	Path      string         `json:"path"`
+	State     string         `json:"state"`
+	Task      int            `json:"task,omitempty"`
+	Worker    string         `json:"worker,omitempty"`
+	Review    bool           `json:"needs_review"`
+	Expected  gitstore.Entry `json:"expected"`
+	Current   gitstore.Entry `json:"current"`
+	Error     string         `json:"error,omitempty"`
 }
 
 // Compare against the selected integration, including paths changed in Git
@@ -74,14 +75,19 @@ func (a *App) liveChanges(s *State) ([]LiveChange, error) {
 	if err != nil {
 		return nil, err
 	}
+	view, err := a.repo.LiveView(list)
+	if err != nil {
+		return nil, err
+	}
 	for _, path := range list {
-		e, err := a.repo.LiveEntry(path)
+		f, err := view.MoveCapture(path, true)
+		e := f.Entry
 		c, d := s.Claims[path], s.Drafts[path]
 		firstSeen, protected := s.Project.Original[path]
 		if err == nil && e == expected[path] && d == nil && !(protected && firstSeen != e) {
 			continue
 		}
-		item := LiveChange{Path: path, Expected: expected[path], Current: e, State: "external", Review: true}
+		item := LiveChange{alternate: f.Alternate, Path: path, Expected: expected[path], Current: e, State: "external", Review: true}
 		if _, ok := s.Project.Preexisting[path]; ok {
 			item.State = "pre-existing"
 		}

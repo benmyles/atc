@@ -430,9 +430,14 @@ func (a *App) planCheckpoint(s *State, o options, p *proposal) error {
 		if _, ok := s.Project.Preexisting[path]; ok {
 			return conflict("protected pre-existing change at %q", path)
 		}
-		f, e := a.repo.Capture(path)
+		f, e := a.repo.MoveCapture(path, false)
 		if e != nil {
 			return conflict("%v", e)
+		}
+		if f.Pointer {
+			if e = a.repo.CheckLFSPointer(path, *f.LFS); e != nil {
+				return conflict("%v", e)
+			}
 		}
 		if f.Entry == c.Baseline {
 			if len(o.pos) != 0 || len(s.DraftOrigins[path]) != 0 {
@@ -610,7 +615,7 @@ func (it *intent) preparedPins() []string {
 func (p *proposal) restoreChanges() []restoreio.Change {
 	changes := make([]restoreio.Change, 0, len(p.Paths))
 	for _, path := range p.Paths {
-		changes = append(changes, restoreio.Change{Path: path, Before: p.Before[path], After: p.Proposed[path].Entry})
+		changes = append(changes, restoreio.Change{Path: path, Before: p.Before[path], After: p.Proposed[path].Entry, LFS: p.Proposed[path].LFS})
 	}
 	return changes
 }
@@ -925,6 +930,13 @@ func (a *App) planRestore(s *State, o options, p *proposal) error {
 	if err != nil {
 		return err
 	}
+	if err = a.repo.Verify(cp.Commit); err != nil {
+		return missing("restore source unavailable: %v", err)
+	}
+	objects, err := a.repo.LFSObjects(cp.Commit)
+	if err != nil {
+		return err
+	}
 	p.Source = o.pos[0]
 	p.Task = t.ID
 	p.Current = t.Tip
@@ -948,6 +960,9 @@ func (a *App) planRestore(s *State, o options, p *proposal) error {
 		live.Data = nil
 		p.Before[path] = live
 		f := gitstore.Captured{Entry: target[path]}
+		if object, ok := objects[path]; ok {
+			f.LFS = &object
+		}
 		if f.OID != "" {
 			f.Data, e = a.repo.Blob(f.OID)
 			if e != nil {

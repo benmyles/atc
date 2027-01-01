@@ -191,6 +191,23 @@ A stopped or expired worker's
 changed files need review. Re-read the drafts and explicitly reclaim the
 reviewed paths with `atc --as W1 claim --review FILE` before editing.
 
+## Read-only Git commands
+
+The shell hook allows Git inspection, including `git status`, `git diff`,
+`git log`, `git show`, `git ls-files`, `git branch --list`,
+`git config --get` and `git lfs ls-files`. These commands inspect the
+ordinary checkout. Use `atc status`, `atc diff` and `atc show` for private
+task history, ownership and drafts.
+
+A recognized write anywhere in a parsed shell command still triggers a
+denial. For example, `git status && git add .` is denied. Use ATC for
+writes, recovery and delivery. Unknown aliases, dynamic subcommands and
+ambiguous forms may also be denied. The hook makes this decision without
+executing Git. A read-only Git operation can still refresh Git's stat cache
+or invoke locally configured tools. Keep project-specific restrictions in
+effect. Existing generated hooks pick up this change when the executable
+at their configured path is upgraded.
+
 ## Boundaries and troubleshooting
 
 - The generated command invokes `atc hook HOST` with one JSON event on stdin
@@ -203,7 +220,7 @@ reviewed paths with `atc --as W1 claim --review FILE` before editing.
   supported file tool. Expect a denial naming the holder, no partial acquisition
   and no file change. Inspect `atc events` and both workers' inboxes. If the hook
   did not run, check project settings, permissions and the absolute binary path.
-- The shell hook recognizes direct Git commands and declines them. It cannot
+- The shell hook declines direct Git changes. It cannot
   enforce policy across arbitrary shell scripts, wrappers, tools or unrestricted
   processes. A missing or timed-out hook may leave the client free to proceed.
   Require every worker to use `atc` for version control and make explicit claims

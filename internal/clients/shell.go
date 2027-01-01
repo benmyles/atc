@@ -13,13 +13,21 @@ var (
 	labelRE   = regexp.MustCompile(`^[a-zA-Z0-9_./:@+][a-zA-Z0-9_./:@+-]{0,149}$`)
 	psATC     = regexp.MustCompile(`(?i)^[ \t]*(?:&[ \t]+)?(?:[^ \t"'\n]*[/\\])?atc(?:\.exe)?[ \t]+--as(?:[ \t]+|=)([^\s;|&]+)[ \t]+`)
 	psLiteral = regexp.MustCompile(`(?i)^[ \t]*(?:&[ \t]+)?(?:[^ \t"'\n]*[/\\])?atc(?:\.exe)?[ \t]+([a-z0-9_./:@+= \t-]+)$`)
-	psGit     = regexp.MustCompile(`(?i)^[ \t]*(?:&[ \t]+)?(?:[^ \t"'\n]*[/\\])?git(?:\.exe)?(?:[\s;|&]|$)`)
+	psGit     = regexp.MustCompile(`(?i)^[ \t]*(?:&[ \t]+)?(?:[^ \t"'\n]*[/\\])?(git(?:-lfs)?)(?:\.exe)?(?:\s|$)`)
 )
 
 // A cooperative check for recognizable direct Git commands, not a shell
 // sandbox. Never expand variables, evaluate scripts or log the original text.
 func inspectShell(command string, powerShell bool) (label string, git, replace bool) {
 	if powerShell {
+		for _, part := range strings.FieldsFunc(command, func(r rune) bool { return strings.ContainsRune(";|&\n", r) }) {
+			if match := psGit.FindStringSubmatch(part); match != nil {
+				args := strings.Fields(part[len(match[0]):])
+				if !readOnly(strings.ToLower(match[1]), args) {
+					return "", true, false
+				}
+			}
+		}
 		if m := psLiteral.FindStringSubmatch(command); m != nil {
 			if name, fresh := startBinding(strings.Fields(m[1])); name != "" {
 				return name, false, fresh
@@ -28,7 +36,7 @@ func inspectShell(command string, powerShell bool) (label string, git, replace b
 		if m := psATC.FindStringSubmatch(command); m != nil && labelRE.MatchString(m[1]) {
 			return m[1], false, false
 		}
-		return "", psGit.MatchString(command), false
+		return "", false, false
 	}
 	if len(command) > 256<<10 || !(strings.Contains(command, "git") || strings.Contains(command, "atc")) {
 		return "", false, false
@@ -39,7 +47,7 @@ func inspectShell(command string, powerShell bool) (label string, git, replace b
 	}
 	syntax.Walk(script, func(n syntax.Node) bool {
 		call, ok := n.(*syntax.CallExpr)
-		if ok && invokesGit(call.Args) {
+		if ok && blockedGit(call.Args) {
 			git = true
 		}
 		return !git
@@ -119,13 +127,17 @@ func startBinding(args []string) (string, bool) {
 	return label, seen["--new"]
 }
 
-func invokesGit(args []*syntax.Word) bool {
+func blockedGit(args []*syntax.Word) bool {
 	for len(args) > 0 {
 		name := path.Base(literal(args[0]))
 		args = args[1:]
 		switch name {
-		case "git", "git.exe":
-			return true
+		case "git", "git.exe", "git-lfs", "git-lfs.exe":
+			words := make([]string, len(args))
+			for i, w := range args {
+				words[i] = literal(w)
+			}
+			return !readOnly(strings.TrimSuffix(name, ".exe"), words)
 		case "command", "env", "exec", "sudo":
 			for len(args) > 0 {
 				s := literal(args[0])

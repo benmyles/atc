@@ -631,3 +631,25 @@ The minimal verification also cost a median 2.2 ms more per matched pair.
 The two queue sizes and the one-file check are diagnostic workloads.
 They cannot establish a change in time or tokens per successful port.
 The [measured application study](study.md) ended before these fixes.
+
+## Git LFS pin audit
+
+Run the storage microbenchmarks locally with
+
+```sh
+go test ./internal/gitstore -run '^$' -bench='Benchmark(LFSAudit|AuditPins)' -benchtime=5x -count=2 -benchmem
+```
+
+The LFS fixture audits eight different commits that share one 8 MiB
+object. Setup is outside the timed loop. Both variants inspect the
+pins, check Git connectivity and hash the entire payload once per batch.
+The second removes the derived object lists before timing, forcing a
+fresh attribute and pointer scan for each revision.
+
+On a Linux AMD64 Ryzen 9 7950X3D host with Go 1.27.5, the two five-iteration
+runs took 6.55 and 6.69 ms per batch with the lists, and 37.46 and 38.25 ms
+without them. Allocations were about 152 kB and 1.73 MB per batch,
+respectively. The ordinary 13-pin batch took 2.79 and 2.74 ms.
+These are warm local measurements. Each distinct payload still adds
+read and hashing cost. These runs measure neither network transfer nor
+a team's development time.

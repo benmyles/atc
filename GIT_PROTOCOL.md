@@ -35,9 +35,32 @@ Record the symbolic HEAD ref or detached state along with the tip. Moving to a d
 
 Run Git via argument arrays with explicit directories, a controlled environment and checked exit codes. Clear inherited repository, index and alternate object paths. Keep checkout policy, hooks and global Git configuration from silently changing the private projection. Use full object IDs, literal paths and NUL-delimited records. Validate path components, aliases and symlinks before access. Keep logs free of file bodies and secrets.
 
+## Git LFS objects
+
+Use the canonical [Git LFS v1 pointer](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md)
+as the Git blob for a nonempty tracked file. Keep the Git blob ID distinct
+from the payload SHA-256 in both SHA-1 and SHA-256 repositories. The
+ordinary empty blob represents an empty file. Use the target tree's rules
+during validation, composition and replay. Reject changes that implicitly
+switch the representation of an unselected file.
+
+Capture by streaming the reviewed file and checking its descriptor and
+path identities. During checkpoint application, stream to a temporary
+private object, compare the exact size and SHA-256 to the reviewed
+pointer, sync and install without replacement. A cache hit also requires
+verification. Retain each required object before pinning its commit.
+Discovery, draft diffs and previews never populate the live LFS cache.
+
+A per-pin list under `objects.git/atc-lfs-index` caches only the derived
+set of payloads. Its checksum covers the version, commit and contents.
+A cache miss or damage causes a fresh tree inspection. A batch verifies
+each distinct payload once. Full integrity checks derive the set from Git
+again. Restore stages expanded bytes through the ordinary restore journal,
+using the reviewed rules on both sides of a file exchange.
+
 ## Checkpoint admission
 
-For every selected path `p`, compare entries including absence, file type, executable mode and content. For the initial slice accept ordinary files without content transforms. Detect the unsupported cases before taking ownership.
+For every selected path `p`, compare entries including absence, file type, executable mode and content. Support ordinary files and the standard Git LFS projection. Detect the unsupported cases before taking ownership.
 
 | Symbol | Meaning |
 |---|---|

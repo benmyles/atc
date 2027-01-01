@@ -44,6 +44,11 @@ func (g git) run(input string, args ...string) (string, error) {
 	defer cancel()
 	flags := []string{"-c", "core.fsmonitor=false", "-c", "gc.auto=0",
 		"-c", "maintenance.auto=false", "-c", "core.fsync=all", "-c", "submodule.recurse=false"}
+	if args[0] == "lfs" || args[0] == "push" {
+		// A local preference to skip missing media cannot weaken a
+		// reviewed publication or its pre-push hook.
+		flags = append(flags, "-c", "lfs.allowincompletepush=false")
+	}
 	cmd := exec.CommandContext(ctx, "git", append(flags, args...)...)
 	cmd.Dir = string(g)
 	for _, variable := range os.Environ() {

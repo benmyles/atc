@@ -369,8 +369,13 @@ func (a *App) compareLive(s *State, recipe runner.Recipe) error {
 	if _, ok := expected["atc.toml"]; !ok && !slices.Contains(tracked, "atc.toml") && !slices.Contains(watched, "atc.toml") {
 		delete(wanted, "atc.toml")
 	}
-	for _, path := range slices.Sorted(maps.Keys(wanted)) {
-		e, err := a.repo.LiveEntry(path)
+	paths := slices.Sorted(maps.Keys(wanted))
+	view, err := a.repo.LiveView(paths)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		e, err := view.LiveEntry(path)
 		if err != nil {
 			return conflict("cannot validate live input %q: %v", path, err)
 		}

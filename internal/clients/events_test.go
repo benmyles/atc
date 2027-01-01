@@ -99,7 +99,10 @@ func TestNativeHooks(t *testing.T) {
 			if a := send(pre, tt.read, fields{"file_path": "a.go"}); a.Kind != "other" {
 				t.Fatal(a)
 			}
-			if a := send(pre, tt.shell, fields{tt.arg: "git status"}); a.Kind != "direct-git" {
+			if a := send(pre, tt.shell, fields{tt.arg: "git status"}); a.Kind != "other" {
+				t.Fatal(a)
+			}
+			if a := send(pre, tt.shell, fields{tt.arg: "git add file"}); a.Kind != "direct-git" {
 				t.Fatal(a)
 			}
 			denied := reply(t, p, errors.New("held by W1"))
@@ -227,12 +230,12 @@ func TestShell(t *testing.T) {
 		{"atc --session abc --as W1 status", "W1", false},
 		{"atc read -- --as W1 status", "", false},
 		{"command -v git", "", false},
-		{"env X=1 /usr/bin/git status", "", true},
-		{"cd src && git diff | cat", "", true},
+		{"env X=1 /usr/bin/git status", "", false},
+		{"cd src && git diff | cat", "", false},
 		{"cd src && '/usr/bin/atc' --as 'W2' read main.go | head", "W2", false},
 		{"A=1; export X=y && atc --as=W3 start 2", "W3", false},
-		{"atc --as W1 start 1; command git log", "", true},
-		{"echo $(git status)", "", true},
+		{"atc --as W1 start 1; command git log", "W1", false},
+		{"echo $(git status)", "", false},
 		{"echo 'git commit' # atc --as W1 start 1", "", false},
 		{"echo $(atc --as W4 status)", "", false},
 		{"cat <<'EOF'\ngit add .\natc --as W2 claim f\nEOF", "", false},
@@ -251,7 +254,7 @@ func TestShell(t *testing.T) {
 	if label, git, _ := inspectShell(`& C:\tools\atc.exe --as W1 start 7`, true); label != "W1" || git {
 		t.Fatal("PowerShell label")
 	}
-	if _, git, _ := inspectShell(`git.exe log`, true); !git {
+	if _, git, _ := inspectShell(`git.exe log`, true); git {
 		t.Fatal("PowerShell Git")
 	}
 }
@@ -336,4 +339,43 @@ func FuzzHook(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestReadOnlyGitCommands(t *testing.T) {
+	for _, command := range []string{
+		"git status --short", "git --version", "git lfs version", "git-lfs env", "git lfs ls-files -l", "git lfs status",
+		"git --no-pager -C 'source tree' -c color.ui=false diff --cached -- file", "git show HEAD:file", "git log --oneline | head",
+		"git --git-dir=/repo/.git --work-tree=/repo rev-parse HEAD", "git ls-files -z", "git cat-file -p HEAD",
+		"git branch -avv", "git branch --show-current", "git branch --list 'topic/*'", "git tag --points-at HEAD",
+		"git config --local --get user.name", "git config --list --show-origin", "git config remote.origin.url",
+		"git remote -v", "git remote get-url origin", "git worktree list --porcelain", "git stash show -p", "git reflog show",
+		"git symbolic-ref --short HEAD", "git diff -- --output", "git hash-object --stdin", "git grep foo",
+		"git merge-base --is-ancestor HEAD main", "command git check-attr filter -- a", "git for-each-ref refs/heads",
+	} {
+		if _, blocked, _ := inspectShell(command, false); blocked {
+			t.Errorf("denied %q", command)
+		}
+	}
+	for _, command := range []string{
+		"git commit -am msg", "git -C src reset --hard", "git -c color.ui=auto push", "git switch main", "git checkout -- f",
+		"git status && git add .", "git diff | command git apply", "echo $(git clean -fd)", "env X=1 /usr/bin/git fetch",
+		"git branch foo", "git branch -D foo", "git branch --list -m a b", "git branch --color foo", "git tag latest",
+		"git config user.name value", "git config --global --unset user.name", "git config set a.b val", "git remote set-url origin x",
+		"git worktree prune", "git stash", "git stash pop", "git reflog expire --all", "git symbolic-ref HEAD refs/heads/foo",
+		"git hash-object -w f", "git diff --output=patch", "git fsck --lost-found", "git unknown", "git $verb file",
+		"git lfs install", "git lfs track '*.bin'", "git lfs pull", "git-lfs push origin main", "git lfs lock asset",
+		"git status; atc --as W start 3; git reset",
+	} {
+		if _, blocked, _ := inspectShell(command, false); !blocked {
+			t.Errorf("allowed %q", command)
+		}
+	}
+	for command, want := range map[string]bool{
+		`& C:\tools\git.exe -C repo status`: false, "git diff | Out-String": false, "git.exe status; git.exe push": true,
+		"git lfs ls-files": false, "git lfs fetch": true, "git add file": true,
+	} {
+		if _, blocked, _ := inspectShell(command, true); blocked != want {
+			t.Errorf("PowerShell: %q", command)
+		}
+	}
 }

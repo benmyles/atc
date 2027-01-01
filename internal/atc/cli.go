@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const Version = "0.2.3"
+const Version = "0.2.4"
 const (
 	assertion    = 1
 	usage        = 2

@@ -7,9 +7,20 @@ to executable evidence. The [operator guide](operator.md) describes the
 supported interface. The [performance report](performance.md) separates
 toolchain measurements from the [live application study](study.md).
 
-The current candidate is 0.2.3, schema 3. It includes post-study changes.
+The current candidate is 0.2.4, schema 3. It includes post-study changes.
 The two live builds that completed ports were 0.1.1 and 0.2.0. The
 [per-run data](study.csv) retains failures, partial usage and elapsed time.
+
+## Git LFS and shell hooks · 0.2.4
+
+Run `go test -race ./internal/gitstore ./internal/atc -run TestLFS`
+with Git LFS installed. The CLI fixtures exercise checkpoint and restore
+interruptions, draft moves, tracking changes, input mutations, export,
+local upload with and without a pre-push hook and a fresh clone. The
+storage cases cover both Git object formats, large files, local cache
+damage, pointer grammar and rejection of unexpected driver commands.
+Run `go test -race ./internal/clients/...` for read-only and mutating
+shell commands across the four client adapters.
 
 ## Candidate validation · 0.2.3
 
@@ -373,10 +384,10 @@ time in the JSON output describe the synthetic exercise only. The
 ## Explicit limits
 
 The initial contract has one code parent, multiple planning prerequisites,
-a single supervised verification slot and ordinary files. ATC accepts
+a single supervised verification slot, ordinary files and Git LFS. ATC accepts
 separate initialized development checkouts. It does not transfer task
 ownership across checkouts, run parallel verification slots, project
-submodules or filters, or choose hunk ownership. Extending these would
+submodules or arbitrary filters, or choose hunk ownership. Extending these would
 require new ownership and projection tests. The suite has no evidence of
 safe arbitrary overlapping writes, host power loss under all filesystem
 settings, or real-world remote hosting policy. Local SSH signing and bare

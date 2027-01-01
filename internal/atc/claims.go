@@ -218,7 +218,12 @@ func (a *App) readFile(path string, include bool) (M, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := a.repo.Capture(path)
+	var f gitstore.Captured
+	if include {
+		f, err = a.repo.ReadCapture(path)
+	} else {
+		f, err = a.repo.Capture(path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -260,10 +265,20 @@ func (a *App) readFile(path string, include bool) (M, error) {
 	}
 	m := M{"entry": f.Entry, "path": path, "absent": f.OID == ""}
 	if include {
-		if a.json && !utf8.Valid(f.Data) {
-			m["content_base64"] = f.Data
+		if f.LFS != nil {
+			m["lfs"] = f.LFS
+			m["pointer"] = f.Pointer
+			if f.Content == nil {
+				m["content_omitted"] = true
+				m["_text"] = string(f.Data)
+				m["_notice"] = "Git LFS file exceeds the read limit. Showing the verified pointer.\n"
+				return m, nil
+			}
+		}
+		if a.json && !utf8.Valid(f.Content) {
+			m["content_base64"] = f.Content
 		} else {
-			m["content"] = string(f.Data)
+			m["content"] = string(f.Content)
 			m["_text"] = m["content"]
 		}
 		if f.OID == "" {
