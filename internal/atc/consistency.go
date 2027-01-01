@@ -22,6 +22,17 @@ func (s *State) checkConsistency(generation int64, base, integration, members st
 	if s.Project.Lease < 1 || s.Project.Lease > 86400 {
 		return inconsistent("invalid lease duration")
 	}
+	// Both maps describe the same protected paths. Losing the original
+	// blob of an untracked file can make a move look like a new addition.
+	if len(s.Project.Preexisting) != len(s.Project.Original) {
+		return inconsistent("incomplete pre-existing file observations")
+	}
+	for path, status := range s.Project.Preexisting {
+		entry, ok := s.Project.Original[path]
+		if !ok || !entry.ValidObservation(path, s.Project.Format) || status == "" || status == "??" && entry.OID == "" {
+			return inconsistent("invalid pre-existing file observation")
+		}
+	}
 	// IDs are append-only. A hole can make len(tasks)+1 overwrite an
 	// existing task. Planning edges and code parents share one DAG.
 	visited := make(map[int]uint8, len(s.Tasks))

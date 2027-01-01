@@ -168,29 +168,32 @@ type Session struct {
 }
 type Claim struct {
 	moveReview
-	ReviewedDraft *gitstore.Entry `json:"reviewed_draft,omitempty"`
-	Move          *draftMove      `json:"move,omitempty"`
-	Path          string          `json:"path"`
-	Session       string          `json:"session"`
-	Worker        string          `json:"worker"`
-	Task          int             `json:"task"`
-	Generation    int64           `json:"generation"`
-	Expires       int64           `json:"expires"`
-	Baseline      gitstore.Entry  `json:"baseline"`
-	Resource      bool            `json:"resource,omitempty"`
+	ReviewedDraft     *gitstore.Entry `json:"reviewed_draft,omitempty"`
+	ReviewedAlternate string          `json:"reviewed_alternate,omitempty"`
+	Move              *draftMove      `json:"move,omitempty"`
+	Path              string          `json:"path"`
+	Session           string          `json:"session"`
+	Worker            string          `json:"worker"`
+	Task              int             `json:"task"`
+	Generation        int64           `json:"generation"`
+	Expires           int64           `json:"expires"`
+	Baseline          gitstore.Entry  `json:"baseline"`
+	Resource          bool            `json:"resource,omitempty"`
 }
 type Draft struct {
 	moveReview
-	Move       *draftMove     `json:"move,omitempty"`
-	Session    string         `json:"session"`
-	Generation int64          `json:"generation,omitempty"`
-	Path       string         `json:"path"`
-	Task       int            `json:"task"`
-	Worker     string         `json:"worker"`
-	Baseline   gitstore.Entry `json:"baseline"`
-	Observed   gitstore.Entry `json:"observed"`
-	Review     bool           `json:"needs_review"`
-	Reason     string         `json:"reason"`
+	Move              *draftMove     `json:"move,omitempty"`
+	Session           string         `json:"session"`
+	Generation        int64          `json:"generation,omitempty"`
+	Path              string         `json:"path"`
+	Task              int            `json:"task"`
+	Worker            string         `json:"worker"`
+	Baseline          gitstore.Entry `json:"baseline"`
+	Observed          gitstore.Entry `json:"observed"`
+	ObservedLFS       string         `json:"observed_lfs,omitempty"`
+	ObservedAlternate string         `json:"observed_alternate,omitempty"`
+	Review            bool           `json:"needs_review"`
+	Reason            string         `json:"reason"`
 }
 type State struct {
 	Project     Project             `json:"project"`

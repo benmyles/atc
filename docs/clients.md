@@ -119,6 +119,10 @@ atc help lead | diff -u .agents/skills/atc-lead/SKILL.md -
 atc help worker | diff -u .agents/skills/atc-worker/SKILL.md -
 ```
 
+When removing a personal installation, ATC checks the default Codex
+and Claude Code profiles as well as custom configuration directories.
+Resolve any manual hook references before removing the executable.
+
 Keep local instructions intact. If the guides are changing, remove unmodified
 project copies with `atc remove` and personal copies with
 `atc uninstall --keep-binary` using the old version, then install the new
@@ -198,6 +202,11 @@ The shell hook allows Git inspection, including `git status`, `git diff`,
 `git config --get` and `git lfs ls-files`. These commands inspect the
 ordinary checkout. Use `atc status`, `atc diff` and `atc show` for private
 task history, ownership and drafts.
+
+Use `git lfs ls-files` to inspect tracked assets. Running `git lfs track`
+without arguments can install hooks, so it requires a separate operator
+action. Even inspection commands such as `git lfs status` can initialize
+local Git LFS metadata on first use.
 
 A recognized write anywhere in a parsed shell command still triggers a
 denial. For example, `git status && git add .` is denied. Use ATC for

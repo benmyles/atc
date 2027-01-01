@@ -267,8 +267,28 @@ func (r *Repo) checkStore(export bool) error {
 			return fmt.Errorf("missing or redirected Git directory %q", name)
 		}
 	}
-	for _, name := range []string{"HEAD", "config"} {
+	// Git follows symlinked loose object directories on hash-object -w.
+	// Inspect the fanout before any private write, including new commits
+	// and merges whose object IDs aren't known in advance.
+	for _, name := range []string{"objects", "objects/pack"} {
+		children, err := os.ReadDir(filepath.Join(real, name))
+		if errors.Is(err, os.ErrNotExist) && name == "objects/pack" {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range children {
+			if entry.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("redirected Git object storage in %q", name)
+			}
+		}
+	}
+	for _, name := range []string{"HEAD", "config", "packed-refs"} {
 		info, err := os.Lstat(filepath.Join(real, name))
+		if errors.Is(err, os.ErrNotExist) && name == "packed-refs" {
+			continue
+		}
 		if err != nil || !info.Mode().IsRegular() {
 			return fmt.Errorf("missing or redirected Git metadata %q", name)
 		}
@@ -385,12 +405,13 @@ func (r *Repo) Import(localDir, oid string) error {
 		if err != nil {
 			return err
 		}
+		source.Store = r.Store
 		source.storage, err = source.LFSStorage()
 		if err != nil {
 			return err
 		}
-		for path, o := range objects {
-			if err = r.retainLFS(source, path, o, "", false); err != nil {
+		for o, paths := range mediaSources(objects) {
+			if err = r.retainLFS(source, paths, o, "", false); err != nil {
 				return err
 			}
 		}

@@ -122,14 +122,24 @@ func (c Change) capture(r *gitstore.Repo, path string) (gitstore.Captured, error
 }
 
 func exact(a, b gitstore.Captured) bool {
-	return a.Entry == b.Entry && a.Identity == b.Identity
+	return a.Entry == b.Entry && a.Identity == b.Identity && sameRepresentation(a, b)
 }
 
 func moved(a, b gitstore.Captured) bool {
 	if a.OID == "" {
 		return exact(a, b)
 	}
-	return a.SameAfterRename(b)
+	return a.SameAfterRename(b) && sameRepresentation(a, b)
+}
+
+// A pointer and an expanded asset can share both their Git entry and
+// length. Rename changes ctime, so even the file stamp cannot distinguish
+// a same-size substitution made by an editor preserving mtime.
+func sameRepresentation(a, b gitstore.Captured) bool {
+	if a.Pointer != b.Pointer || (a.LFS == nil) != (b.LFS == nil) {
+		return false
+	}
+	return a.LFS == nil || *a.LFS == *b.LFS
 }
 
 // Compare cheap descriptor-relative metadata on both sides of the longer

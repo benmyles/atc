@@ -84,10 +84,11 @@ func (c command) run(args ...string) ([]byte, error) {
 	if args[0] == "status" {
 		// Never execute an LFS process or populate the live media cache.
 		flags = append(flags, "-c", "filter.lfs.clean=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false")
-		// ATC's snapshots compare executable bits and file versions.
-		// Do not let a checkout's relaxed stat settings omit candidates
-		// from import, live diffs or reconciliation.
-		flags = append(flags, "-c", "core.fileMode=true", "-c", "core.trustctime=true", "-c", "core.checkStat=default")
+		// ATC compares file type as well as executable bits and versions.
+		// core.symlinks=false would hide a tracked link replaced by a
+		// regular file containing its target text.
+		flags = append(flags, "-c", "core.symlinks=true", "-c", "core.fileMode=true",
+			"-c", "core.trustctime=true", "-c", "core.checkStat=default")
 	}
 	if c.index != "" {
 		// A temporary index must never create sharedindex.* in the live

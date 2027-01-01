@@ -175,7 +175,7 @@ func (a *App) planBranch(s *State, anchors []int, p *proposal) error {
 	p.Task, p.Current, p.Branch = anchor, s.Tasks[anchor].Tip, changes
 	trees, err := a.repo.PreviewBranch(p.branchReplay(s, "preview"))
 	if err != nil {
-		if errors.Is(err, gitstore.ErrConflict) {
+		if errors.Is(err, gitstore.ErrConflict) || errors.Is(err, gitstore.ErrUnsupportedCheckout) {
 			return conflict("%v. Integration unchanged. Review the individual contributions", err)
 		}
 		return err

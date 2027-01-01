@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -172,8 +173,10 @@ func (a *App) init(trust bool) (M, error) {
 		if err = a.checkBase(s); err != nil {
 			return nil, err
 		}
-		if err = a.repo.Verify(s.Project.Base); err != nil {
-			return nil, missing("retained base unavailable. Inspect atc recover --preview. %v", err)
+		// A retry must check the active private revisions too. The base
+		// alone cannot reveal a lost payload from a later checkpoint.
+		if err = a.verifyHistory(s); err != nil {
+			return nil, missing("cannot verify retained history. %v", err)
 		}
 		project := s.Project
 		if trust {
@@ -186,9 +189,9 @@ func (a *App) init(trust bool) (M, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	cfg, err := runner.Load(a.repo.Root)
-	if err != nil {
-		return nil, missing("invalid atc.toml: %v", err)
+	cfg, policyErr := runner.Load(a.repo.Root)
+	if policyErr != nil && (trust || !errors.Is(policyErr, runner.ErrPolicyPointer)) {
+		return nil, missing("%v", policyErr)
 	}
 	base, headRef, err := a.repo.HeadState()
 	if err != nil {
@@ -225,11 +228,19 @@ func (a *App) init(trust bool) (M, error) {
 			project.Lease = cfg.Lease
 		}
 	}
-	project.Original = map[string]gitstore.Entry{}
-	for path := range changes {
-		entry, e := r.LiveEntry(path)
+	paths := slices.Sorted(maps.Keys(changes))
+	view, err := r.LiveView(paths)
+	if err != nil {
+		return nil, missing("inspect pre-existing attributes: %v", err)
+	}
+	project.Original = make(map[string]gitstore.Entry, len(paths))
+	for _, path := range paths {
+		entry, e := view.LiveEntry(path)
 		if e != nil {
 			return nil, missing("inspect pre-existing change %q: %v", path, e)
+		}
+		if changes[path] == "??" && entry.OID == "" {
+			return nil, conflict("pre-existing file %q disappeared during import. Repeat init after inspection", path)
 		}
 		project.Original[path] = entry
 	}
@@ -316,7 +327,11 @@ func (a *App) init(trust bool) (M, error) {
 	if err = syncDir(parent); err != nil {
 		return nil, err
 	}
-	return a.initReply(project, false, trust), nil
+	reply := a.initReply(project, false, trust)
+	if policyErr != nil {
+		reply["policy_issue"] = policyErr.Error()
+	}
+	return reply, nil
 }
 func (a *App) initReply(project Project, existing, trust bool) M {
 	reply := M{"project": project, "state": a.dir, "existing": existing}
@@ -464,7 +479,9 @@ func doctor(cwd string) (M, error) {
 	}
 	m["git_changes"] = changes
 	cfg, configErr := runner.Load(r.Root)
-	if configErr != nil {
+	if errors.Is(configErr, runner.ErrPolicyPointer) {
+		m["policy_issue"] = configErr.Error()
+	} else if configErr != nil {
 		problems = append(problems, configErr.Error())
 	} else {
 		m["config_digest"] = cfg.Digest
@@ -511,7 +528,9 @@ func doctor(cwd string) (M, error) {
 				problems = append(problems, e.Error())
 			} else if e = a.verifyCheckpointRows(s, true); e != nil {
 				problems = append(problems, e.Error())
-			} else if objects, err := r.LFSObjects(s.Integration); err == nil {
+			} else if objects, err := r.LFSObjects(s.Integration); err != nil {
+				problems = append(problems, "inspect Git LFS integration files: "+err.Error())
+			} else {
 				lfs["integration_files"] = len(objects)
 			}
 			if e = a.verifyReceiptRows(); e != nil {

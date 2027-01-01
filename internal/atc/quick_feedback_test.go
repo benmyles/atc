@@ -56,3 +56,25 @@ command=["sh","-c","echo 'compilation failed' >&2; echo 'src/main.go:7:3: mismat
 		t.Fatalf("false or missing locations: %v", owners)
 	}
 }
+
+func TestCheckQuickDistinguishesLiveAndPinnedProfiles(t *testing.T) {
+	d := newLab(t, policy)
+	d.init()
+	d.start("A", 1)
+	d.commit("A", "auth", "saved\n")
+	response := d.expect(prerequisite, "check", "quick", "--task", "1")
+	msg := encode(response["error"])
+	if !strings.Contains(msg, "atc quick") || !strings.Contains(msg, "live") || !strings.Contains(msg, "[checks.") {
+		t.Fatalf("missing verification guidance: %s", msg)
+	}
+	if jobs := list(d.ok("jobs")["jobs"]); len(jobs) != 0 {
+		t.Fatal("queued an unknown profile")
+	}
+	if d.ok("quick")["verified"] != false {
+		t.Fatal("live feedback counted as verification")
+	}
+	d.ok("check", "lint", "--task", "1", "--wait")
+	named := newLab(t, policy+"\n[checks.quick]\ncommand=[\"true\"]\n")
+	named.init()
+	named.ok("check", "quick", "--workspace", "--wait")
+}

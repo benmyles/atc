@@ -653,3 +653,28 @@ respectively. The ordinary 13-pin batch took 2.79 and 2.74 ms.
 These are warm local measurements. Each distinct payload still adds
 read and hashing cost. These runs measure neither network transfer nor
 a team's development time.
+
+### Changes in 0.2.5
+
+Import now batches attribute lookups within each pass. The final observation
+still reads the current rules. In one local comparison, 500 untracked files
+(half matched an LFS rule) and one tracked deletion caused 1,007 calls to
+`git check-attr` on 0.2.4 and 7 on the development build. The same fixture
+with 10 untracked files and one deletion went from 27 calls to 7. A shell
+wrapper counted Git processes, which also adds to the measured cost. For
+501 changes the elapsed times were 1.93 s and 0.25 s. Both builds reported
+identical initial entries and left the Git index byte-for-byte unchanged.
+These are individual observations on this host.
+
+`TestLFSAdmissionAuditsSharedPayloadOnce` checks that one selection audits
+a shared payload once across healthy task pins. Execution and the final
+freshness check still validate the input independently. Warm runner slots
+populate their own media cache for the selected revision so that Git LFS
+checks can inspect the original payload even after ordinary cache pruning.
+
+Identifying an available Git LFS helper adds work to a new process. In a
+small local repository, 40 alternating pairs of `atc receipt ID --json`
+calls measured median times of 12.07 ms before the change and 20.02 ms
+after it with a 14,204,016-byte helper. Without the helper the medians
+were 12.00 ms and 11.93 ms. Repeated lookups in one process can reuse the
+existing tool identity cache.

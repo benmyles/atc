@@ -30,7 +30,7 @@ func (it *intent) validJournal(s *State, action, worker, phase string) bool {
 		return it.Integration == "" && it.NewTip == "" && it.Checkpoint == nil &&
 			len(it.Restacked) == 0 && slices.Contains([]string{"checkpoint", "depends", "restack", "restore", "reconcile"}, action)
 	}
-	if it.Integration == "" {
+	if it.Integration == "" || action != "restack" && len(it.Restacked) > 0 {
 		return false
 	}
 	if action == "reconcile" {
@@ -51,8 +51,13 @@ func (it *intent) validJournal(s *State, action, worker, phase string) bool {
 	case "restack":
 		return it.Checkpoint == nil && it.NewTip == "" && it.validBranchEntries(s)
 	case "depends":
+		parent := s.Tasks[p.Parent]
+		if p.Source != t.ParentTip || parent == nil || parent.Tip == "" ||
+			parent.Tip != first(p.CurrentParentTip, p.ParentTip) || (p.Via == "") != (p.CurrentParentTip == "") {
+			return false
+		}
 		if t.Tip == "" {
-			return it.NewTip == "" && it.Checkpoint == nil
+			return it.NewTip == "" && it.Checkpoint == nil && len(p.Paths) == 0
 		}
 	case "checkpoint", "restore":
 		if t.Parent != p.Parent || t.ParentTip != p.ParentTip {
@@ -92,6 +97,11 @@ func (p *proposal) validSelection(reserved []string) bool {
 		if len(p.Leases) != 0 || len(p.MoveSources) != 0 {
 			return false
 		}
+		for _, f := range p.Proposed {
+			if f.Pointer || f.Identity != "" {
+				return false
+			}
+		}
 	} else if len(p.Leases) != len(p.Before) || p.Session == "" {
 		return false
 	}
@@ -118,7 +128,7 @@ func (p *proposal) validSelection(reserved []string) bool {
 
 // A pin proves retention. Also verify that the pinned commit and the
 // integration describe the actual reviewed transition.
-func (a *App) verifyJournalObjects(it *intent) error {
+func (a *App) verifyJournalObjects(s *State, it *intent) error {
 	p := &it.Plan
 	cp := it.Checkpoint
 	if cp != nil {
@@ -132,18 +142,77 @@ func (a *App) verifyJournalObjects(it *intent) error {
 		}
 	}
 	switch p.Action {
+	case "reconcile":
+		return nil // validated separately against the live checkout
 	case "checkpoint", "restore":
+		for _, rev := range slices.Compact([]string{cp.Previous, p.Integration}) {
+			baseline, err := a.repo.Entries(rev, p.reviewedPaths())
+			if err != nil {
+				return err
+			}
+			for path, before := range p.Before {
+				if before.Entry != baseline[path] {
+					return conflict("operation journal disagrees with the retained baseline at %q", path)
+				}
+			}
+		}
 		if err := a.repo.Validate(cp.Previous, cp.Commit, p.Proposed); err != nil {
 			return conflict("task changes differ from the operation journal. %v", err)
 		}
 		if err := a.repo.Validate(p.Integration, it.Integration, p.Proposed); err != nil {
 			return conflict("integration changes differ from the operation journal. %v", err)
 		}
+		if p.Action == "restore" {
+			source, err := a.checkpoint(p.Source)
+			if err != nil || source.Task != cp.Task || source.Base != cp.Base || source.Parent != cp.Parent || source.Tree != cp.Tree {
+				return conflict("restore journal disagrees with the requested checkpoint")
+			}
+			if err = a.checkRestoreProjection(p.Integration, p.Before); err != nil {
+				return conflict("restore journal disagrees with the original tree. %v", err)
+			}
+			if err = a.checkRestoreProjection(cp.Commit, p.Proposed); err != nil {
+				return conflict("restore journal disagrees with the target tree. %v", err)
+			}
+			if it.Integration != cp.Commit {
+				if err = a.checkRestoreProjection(it.Integration, p.Proposed); err != nil {
+					return conflict("restore journal disagrees with the integration. %v", err)
+				}
+			}
+		}
 	case "depends":
 		paths, err := a.repo.DiffPaths(p.Integration, it.Integration)
 		if err != nil || len(paths) != 0 {
 			return conflict("dependency journal changes the integration projection")
 		}
+		if p.PinnedAncestors != nil {
+			var frozen Checkpoint
+			if p.Via == "" {
+				frozen, err = a.taskCheckpoint(s.Tasks[p.Parent])
+			} else {
+				frozen, err = a.checkpoint(p.Via)
+			}
+			if err != nil || frozen.Task != p.Parent || frozen.Base != p.Base ||
+				frozen.Commit != p.ParentTip || !maps.Equal(frozen.Members, p.PinnedAncestors) {
+				return conflict("dependency journal disagrees with the frozen parent checkpoint")
+			}
+		}
+	}
+	members := s.members()
+	prepared := it.Restacked
+	if cp != nil {
+		prepared = []Checkpoint{*cp}
+	}
+	for _, c := range prepared {
+		members[c.Task] = c.Commit
+		if c.Action == "depends" || c.Action == "restack" {
+			paths, err := a.repo.DiffPaths(c.Previous, c.Commit)
+			if err != nil || !slices.Equal(paths, c.Paths) {
+				return conflict("replay journal disagrees with the contribution of task %d", c.Task)
+			}
+		}
+	}
+	if err := a.repo.VerifyComposition(p.Base, members, it.Integration); err != nil {
+		return conflict("cannot verify the integration journal. %v", err)
 	}
 	return nil
 }

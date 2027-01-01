@@ -24,6 +24,15 @@ func (a *App) checkStaleComposition(s *State, p *proposal) error {
 		}
 	}
 	if len(stale) == 0 {
+		// A different parent can change the meaning of a child's files
+		// through inherited attributes, even with no outdated siblings.
+		if p.Action == "depends" {
+			err := a.previewComposition(s, p)
+			if errors.Is(err, gitstore.ErrConflict) || errors.Is(err, gitstore.ErrUnsupportedCheckout) {
+				return conflict("%v. Integration unchanged. Review the parent and child contributions", err)
+			}
+			return err
+		}
 		// A live LFS rule may be a different task's draft. Check both
 		// planned trees before offering approval or retaining any media.
 		for path, f := range p.Proposed {

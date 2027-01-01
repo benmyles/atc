@@ -57,12 +57,19 @@ func (p fileRoot) personalFiles(home string, remove bool) (map[string][]byte, er
 		filepath.Join(home, ".gemini/antigravity-cli"), filepath.Join(home, ".gemini/antigravity-ide")); err != nil {
 		return nil, err
 	}
+	// A custom profile doesn't retire hooks in the default profile.
+	// Check both before removing any personal files or the binary.
 	for _, h := range []struct{ host, base, name string }{
 		{"codex", codex, "hooks.json"}, {"claude", claude, "settings.json"},
+		{"codex", filepath.Join(home, ".codex"), "hooks.json"},
+		{"claude", filepath.Join(home, ".claude"), "settings.json"},
 		{"droid", factory, "hooks.json"}, {"droid", factory, "hooks/hooks.json"},
 		{"droid", factory, "settings.json"}, {"agy", agy, "hooks.json"},
 	} {
 		path := filepath.Join(h.base, h.name)
+		if _, managed := files[path]; managed {
+			continue
+		}
 		got, err := p.read(path)
 		if err != nil {
 			continue // Never modify unreadable or linked personal settings.

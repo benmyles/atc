@@ -77,11 +77,7 @@ func (r *Repo) buildBranch(p BranchReplay) (BranchResult, error) {
 		tips[step.Task] = oid
 		delete(pending, step.Task)
 	}
-	ordered := make([]string, 0, len(tips))
-	for _, id := range slices.Sorted(maps.Keys(tips)) {
-		ordered = append(ordered, tips[id])
-	}
-	integration, err := r.compose(p.Base, ordered)
+	integration, err := r.compose(p.Base, orderedTips(tips))
 	if err != nil {
 		return BranchResult{}, err
 	}
@@ -94,4 +90,30 @@ func (r *Repo) buildBranch(p BranchReplay) (BranchResult, error) {
 	}
 	result.Integration = integration
 	return result, nil
+}
+
+func orderedTips(tips map[int]string) []string {
+	ordered := make([]string, 0, len(tips))
+	for _, id := range slices.Sorted(maps.Keys(tips)) {
+		ordered = append(ordered, tips[id])
+	}
+	return ordered
+}
+
+// VerifyComposition reproduces a prepared generation without retaining
+// any objects. Equal trees alone cannot identify a restacked history.
+func (r *Repo) VerifyComposition(base string, members map[int]string, want string) error {
+	if err := r.checkStore(false); err != nil {
+		return err
+	}
+	return r.withScratch(func(scratch *Repo) error {
+		got, err := scratch.compose(base, orderedTips(members))
+		if err != nil {
+			return err
+		}
+		if got != want {
+			return errors.New("integration does not match the recorded task tips")
+		}
+		return nil
+	})
 }

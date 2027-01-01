@@ -33,7 +33,9 @@ using the returned `after`. Use `inbox --ack SEQ` for a handled notice.
 
 For Git LFS, edit the expanded asset. A small text pointer may mean the
 payload still needs to be fetched. Check with the lead before replacing
-it. Claim tracking rules and every file being converted together.
+it. Use `git lfs ls-files` for inspection. Claim tracking rules and every
+file being converted together. If a conversion would keep the same blob
+and mode, preserve your work and ask the lead to review the base.
 `atc diff` shows pointers. Review the asset itself and its SHA-256 and
 size. Above 64 MiB, `atc read` records the version and returns a pointer
 or `content_omitted` with LFS metadata in JSON.
@@ -43,7 +45,8 @@ the current bytes, then retry the whole claim group before editing.
 For an unclaimed edit, preserve it and tell the lead. `claim --review`
 applies to a known draft on your task.
 
-Use `quick` for live feedback when configured. It sees concurrent edits.
+Use `atc --as W1 quick` for live feedback. It sees concurrent edits.
+Choose a `[checks.NAME]` profile for pinned verification.
 If `start` reports `quick_issue`, resolve the missing tool or directory first.
 Use `diff --mine --stat` to check scope without printing source.
 Review just your changes, then checkpoint with local authorization.

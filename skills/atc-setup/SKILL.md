@@ -35,6 +35,10 @@ the versioned tracking rules. Standard v1 pointers require matching local
 objects or expanded files. ATC imports media offline. Preserve edits
 and report missing objects for retrieval from the authorized remote
 or a backup. Include private LFS media in space and backup planning.
+If `policy_issue` identifies an LFS pointer for `atc.toml`, preserve it.
+Coordination can start with `atc init`. Have the operator expand and review
+the policy before granting trust. Use `git lfs ls-files` for inspection.
+Even an argument-free `git lfs track` can install hooks.
 Shell hooks permit common read-only Git inspection. Use ATC for changes.
 
 ## Configure the checks

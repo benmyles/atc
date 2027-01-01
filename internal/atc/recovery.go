@@ -59,6 +59,8 @@ func (a *App) planReconcile(s *State, o options, p *proposal) error {
 	if err != nil {
 		return err
 	}
+	busy := make(map[string]bool)
+	unresolvedPointer := false
 	if r.Head != s.Project.Base {
 		if len(s.Drafts) > 0 {
 			return conflict("base moved with outstanding drafts; preserve them and reconcile in a separate checkout")
@@ -86,13 +88,6 @@ func (a *App) planReconcile(s *State, o options, p *proposal) error {
 				return conflict("new staging overlaps a draft: %v", e)
 			}
 			r.DraftEntries = map[string]gitstore.Entry{}
-			for _, path := range drafts {
-				f, e := a.repo.LiveEntry(path)
-				if e != nil {
-					return e
-				}
-				r.DraftEntries[path] = f
-			}
 		}
 		remaining, err := a.liveChanges(s)
 		if err != nil {
@@ -100,6 +95,24 @@ func (a *App) planReconcile(s *State, o options, p *proposal) error {
 		}
 		for _, d := range remaining {
 			if s.Drafts[d.Path] != nil {
+				if d.Error != "" {
+					return conflict("cannot inspect draft %q during reconciliation. %s", d.Path, d.Error)
+				}
+				// liveChanges checks every draft against the retained rules.
+				// The original name may have used the opposite LFS rule.
+				r.DraftEntries[d.Path] = d.Current
+				busy[d.Current.OID] = true
+				busy[d.alternate] = true
+				if d.pointer != nil && d.pointer.FitsOrdinaryFile() && len(s.DraftOrigins) != 0 {
+					// A pointer can appear after release. Its Git blob ID
+					// alone cannot rule out an ordinary draft source.
+					oid, e := a.repo.PointerMoveOID(*d.pointer)
+					if e != nil {
+						unresolvedPointer = true
+					} else {
+						busy[oid] = true
+					}
+				}
 				continue
 			}
 			if d.Expected == d.Current && d.Error == "" {
@@ -113,25 +126,33 @@ func (a *App) planReconcile(s *State, o options, p *proposal) error {
 			}
 		}
 	}
-	for path := range r.Protected {
-		entry, e := a.repo.LiveEntry(path)
+	fault("reconcile-before-observation")
+	paths := slices.Sorted(maps.Keys(r.Protected))
+	view, err := a.repo.LiveView(paths)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		entry, e := view.LiveEntry(path)
 		if e != nil {
 			return e
+		}
+		if r.Protected[path] == "??" && entry.OID == "" {
+			return conflict("untracked file %q disappeared during reconciliation. Inspect a fresh preview", path)
 		}
 		r.Observed[path] = entry
 	}
 	// Reconciliation protects unowned changes. A draft may still be the
 	// other end of a move, so keep every matching or unresolved source.
-	busy := make(map[string]bool)
 	for path, d := range s.Drafts {
 		busy[d.Observed.OID] = true
-		busy[r.DraftEntries[path].OID] = true
+		busy[d.ObservedAlternate] = true
 		for _, prior := range s.DraftOrigins[path] {
 			busy[prior.OID] = true
 		}
 	}
 	for path, origins := range s.DraftOrigins {
-		if s.Drafts[path] != nil || slices.ContainsFunc(origins, func(v draftOrigin) bool { return busy[v.OID] }) {
+		if unresolvedPointer || s.Drafts[path] != nil || slices.ContainsFunc(origins, func(v draftOrigin) bool { return busy[v.OID] }) {
 			continue
 		}
 		if r.RetireOrigins == nil {
@@ -222,23 +243,26 @@ func (a *App) recover(o options) (M, error) {
 	decision := "finish pinned generation"
 	reason := ""
 	p := it.Plan
+	var writing bool
+	if p.Action == "restore" {
+		writing, err = restoreio.Uncommitted(a.repo, digest(it.ID))
+		if err != nil {
+			return nil, conflict("cannot verify the restore journal. %v", err)
+		}
+		if writing && phase != "writing" {
+			return nil, conflict("restore journal shows live writes before the recorded writing phase")
+		}
+	}
 	switch phase {
 	case "intent":
 		decision = "abandon incomplete candidate"
 	case "pinned", "writing":
-		var writing bool
-		if phase == "writing" && p.Action == "restore" {
-			writing, err = restoreio.Pending(a.repo, digest(it.ID))
-			if err != nil {
-				return nil, err
-			}
-		}
 		if err = p.validateAt(s, writing); err != nil {
 			reason = err.Error()
 		}
 		if e := a.verifyHistory(s, it.preparedPins()...); e != nil {
 			reason = e.Error()
-		} else if e := a.verifyJournalObjects(&it); e != nil {
+		} else if e := a.verifyJournalObjects(s, &it); e != nil {
 			return nil, e
 		}
 		if p.Action == "restack" {
@@ -248,7 +272,11 @@ func (a *App) recover(o options) (M, error) {
 		}
 		if p.Action == "restore" {
 			if writing {
-				if _, e := restoreio.Inspect(a.repo, digest(it.ID), p.restoreChanges()); e != nil {
+				complete, e := restoreio.Inspect(a.repo, digest(it.ID), p.restoreChanges())
+				if e != nil {
+					return nil, conflict("interrupted restore needs inspection. %v", e)
+				}
+				if e = a.repo.CheckRestoreTracking(p.Proposed, complete); e != nil {
 					return nil, conflict("interrupted restore needs inspection. %v", e)
 				}
 			} else if e := a.checkUnwrittenRestore(&p); e != nil {
@@ -269,7 +297,7 @@ func (a *App) recover(o options) (M, error) {
 			for _, path := range reviewed {
 				f, e := a.repo.Capture(path)
 				wanted := p.reviewedEntry(path)
-				if e != nil || f.Entry != wanted.Entry || f.Identity != wanted.Identity {
+				if e != nil || versionOf(f) != versionOf(wanted) || f.Identity != wanted.Identity {
 					reason = fmt.Sprintf("live draft changed at %q", path)
 					break
 				}
@@ -283,8 +311,8 @@ func (a *App) recover(o options) (M, error) {
 			reason = err.Error()
 		}
 		if reason != "" {
-			if phase == "writing" {
-				if pending, e := restoreio.Pending(a.repo, digest(it.ID)); e != nil || pending {
+			if p.Action == "restore" {
+				if pending, e := restoreio.Uncommitted(a.repo, digest(it.ID)); e != nil || writing || pending {
 					return nil, conflict("interrupted live write needs manual reconciliation: %s", reason)
 				}
 			}

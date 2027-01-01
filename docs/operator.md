@@ -39,15 +39,23 @@ keeps the recorded digest and lease settings. The missing policy cannot
 run. A changed policy requires a new grant. The
 [configuration guide](profiles.md) explains what can run in each checkout.
 
-**Upgrading to 0.2.4.** Resolve interrupted work with the previous binary
+**Upgrading to 0.2.5.** Resolve interrupted work with the previous binary
 and stop clients first. Back up the private state, install the new binary
 and run `atc upgrade` per initialized checkout. A single SQLite transaction
 migrates schema 1 or 2 to 3. It keeps the existing content stamps for stale
 read detection. Re-read a draft after upgrading before using `claim --review`.
-Projects on 0.2.1 through 0.2.3 already use schema 3. Version 0.2.2 added optional
+Projects on 0.2.1 through 0.2.4 already use schema 3. Version 0.2.2 added optional
 move and review information to that state. Upgrade all writers together
 to retain that information. The CLI JSON envelope remains at version 1.
 Review [installed project guides](clients.md) when updating clients.
+
+Finish running checks before upgrading. Version 0.2.5 includes an
+available `git-lfs` executable in the verification environment, even for
+checks that invoke it indirectly through Git. Earlier passes can become
+outdated. Review `atc jobs` and `atc receipt REQUEST` before rerunning
+checks. If the environment for an ordinary queued check is unavailable,
+restore it and run `atc run`, or cancel the pending request and submit a
+fresh one. A final check whose inputs changed needs a fresh review.
 
 Use the same state root in every client. The default is
 `~/.local/share/atc`. Set `ATC_STATE_DIR` to an absolute directory outside
@@ -130,6 +138,18 @@ fetches media. If a payload is missing, have the operator fetch the
 identified revision with Git LFS or restore the object from backup, then
 repeat the diagnostic. Preserve any edits in the checkout.
 
+If `atc.toml` itself is a tracked pointer, `doctor` and a fresh
+`init` report `policy_issue`. You can coordinate and checkpoint in that
+checkout. Have the operator expand the file, review its contents and
+use the new `config_digest` to grant trust. ATC never treats a pointer
+as an approved command. Repeating `init` checks the active private
+revisions as well as the base for missing media.
+
+Local attribute rules can mask a versioned filter even when they just
+unset it. Keep tracking changes in versioned files. ATC compares staged
+changes with the index's own rules and inspects unstaged changes with
+the current working rules.
+
 Claim the asset before editing. For a tracking change, claim the matching
 `.gitattributes` and all affected files before changing the rule. Include
 the conversions in one checkpoint. For example, to add a new asset type
@@ -141,6 +161,13 @@ atc --as W1 claim art/.gitattributes art/banner.bin
 atc --as W1 diff --mine
 atc --as W1 checkpoint --preview
 ```
+
+A conversion needs a real Git blob or mode change for each selected
+nonempty file. Ordinary text containing an example pointer can have the
+same Git blob as its matching expanded LFS asset. If the mode and blob
+both stay unchanged, ATC cannot represent that conversion in a private
+path selection. Preserve the files and arrange a separately reviewed
+base change with the operator.
 
 The diff shows pointer changes. Review the SHA-256 and byte count and
 inspect the asset with a suitable tool. `atc read` returns the live bytes

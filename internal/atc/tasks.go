@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/benmyles/atc/internal/gitstore"
 	"github.com/benmyles/atc/internal/runner"
 )
 
@@ -393,7 +394,7 @@ func (s *State) switchBlocker(se *Session) string {
 func (a *App) start(id int, o options) (M, error) {
 	var task *Task
 	var session *Session
-	var trusted string
+	var trusted, integration string
 	var last *Receipt
 	drafts := []Draft{}
 	claims := []string{}
@@ -446,6 +447,7 @@ func (a *App) start(id int, o options) (M, error) {
 			s.Epoch++
 		}
 		task, session, trusted = t, se, s.Project.Trusted
+		integration = s.Integration
 		for path, c := range s.Claims {
 			if c.Session == se.ID && c.Task == id {
 				claims = append(claims, path)
@@ -468,13 +470,23 @@ func (a *App) start(id int, o options) (M, error) {
 	// This is guidance only. The claim and quick commands check again.
 	slices.Sort(claims)
 	slices.SortFunc(drafts, func(l, r Draft) int { return strings.Compare(l.Path, r.Path) })
+	var paths []string
+	baselines := map[string]gitstore.Entry{}
 	for i, d := range drafts {
-		if d.needsReview(session, d.Observed) {
+		drafts[i].Review = d.needsReview(session, d.Observed)
+		if !drafts[i].Review {
+			paths = append(paths, d.Path)
+			baselines[d.Path] = d.Baseline
+		}
+	}
+	view, viewErr := a.repo.ComparisonView(integration, paths, baselines)
+	for i, d := range drafts {
+		if d.Review || viewErr != nil {
 			drafts[i].Review = true
 			continue
 		}
-		current, e := a.repo.LiveEntry(d.Path)
-		drafts[i].Review = e != nil || d.needsReview(session, current)
+		current, e := view.Capture(d.Path, false)
+		drafts[i].Review = e != nil || d.needsLiveReview(session, current)
 	}
 	cfg, err := runner.Load(a.repo.Root)
 	quick, issue := quickAvailability(cfg, trusted, err)

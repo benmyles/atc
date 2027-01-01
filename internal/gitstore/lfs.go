@@ -44,7 +44,20 @@ func parsePointer(data []byte) (LFSObject, error) {
 }
 
 func (o LFSObject) valid() bool {
-	return len(o.OID) == 64 && validOID(o.OID) && o.Size >= 0
+	// Git LFS cleans an empty file to the ordinary empty blob.
+	return len(o.OID) == 64 && validOID(o.OID) && o.Size > 0
+}
+
+// Git LFS also recognizes whitespace-padded and legacy pointers. They
+// require review, just like other noncanonical versions. Never wrap one
+// in an outer pointer that changes meaning when checked out again.
+func looksLikePointer(data []byte) bool {
+	if len(data) >= pointerLimit {
+		return false
+	}
+	header := bytes.TrimSpace(data)
+	return bytes.HasPrefix(header, []byte("version https://git-lfs.github.com/spec/")) ||
+		bytes.HasPrefix(header, []byte("version https://hawser.github.com/spec/"))
 }
 
 // Clean is deliberately in-process. No configured driver, hook, storage
@@ -55,7 +68,7 @@ func cleanLFS(f *os.File, size int64, include bool, raw io.Writer) (data, conten
 		if _, err = io.ReadFull(f, content); err != nil || size == 0 {
 			return nil, content, false, err
 		}
-		if size < pointerLimit && bytes.HasPrefix(content, []byte("version https://git-lfs.github.com/spec/")) {
+		if looksLikePointer(content) {
 			_, err = parsePointer(content)
 			return content, content, true, err
 		}
@@ -196,22 +209,30 @@ func (r *Repo) LFSStorage() (string, error) {
 	if err != nil && !exited(err, 1) {
 		return "", err
 	}
+	return r.ResolveLFSStorage(name)
+}
+
+// ResolveLFSStorage applies the same path and overlap checks to an effective
+// lfs.storage supplied by the caller. Delivery uses ordinary Git configuration
+// while private inspection and capture deliberately ignore global settings.
+func (r *Repo) ResolveLFSStorage(name string) (string, error) {
 	if name == "" {
 		name = "lfs"
 	}
 	if !filepath.IsAbs(name) {
 		name = filepath.Join(r.CommonDir, name)
 	}
-	if !filepath.IsAbs(name) || name != filepath.Clean(name) || strings.ContainsAny(name, "\r\n") {
+	if !filepath.IsAbs(name) || name != filepath.Clean(name) || strings.ContainsAny(name, "\x00\r\n") {
 		return "", errors.New("invalid Git LFS storage directory")
 	}
-	if within(r.Root, name) && !within(r.CommonDir, name) || r.Store != "" && r.Store != r.Root && (within(r.Store, name) || within(name, r.Store)) {
+	live := within(r.Root, name) && !within(r.CommonDir, name) || within(filepath.Join(name, "objects"), r.Root)
+	if live || r.Store != "" && r.Store != r.Root && (within(r.Store, name) || within(name, r.Store)) {
 		return "", errors.New("Git LFS storage overlaps the checkout or private store")
 	}
 	return name, nil
 }
 
-func (o LFSObject) open(storage string) (*os.File, error) {
+func (o LFSObject) open(storage string, private bool) (*os.File, error) {
 	if !o.valid() || !filepath.IsAbs(storage) {
 		return nil, errors.New("invalid Git LFS object or storage path")
 	}
@@ -221,10 +242,10 @@ func (o LFSObject) open(storage string) (*os.File, error) {
 		return nil, err
 	}
 	f := os.NewFile(uintptr(fd), name)
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() != o.Size {
+	info, err := mediaStat(f)
+	if err != nil || info.Size != o.Size || private && info.Nlink != 1 {
 		f.Close()
-		return nil, errors.New("unexpected Git LFS object type or size")
+		return nil, errors.New("unexpected Git LFS object type, link count or size")
 	}
 	return f, nil
 }
@@ -247,6 +268,10 @@ func (o LFSObject) copy(dst io.Writer, f *os.File) error {
 		return errors.New("wrong Git LFS payload size or identity")
 	}
 	h := sha256.New()
+	var small bytes.Buffer
+	if o.Size < pointerLimit {
+		dst = io.MultiWriter(dst, &small)
+	}
 	if _, err = io.CopyN(io.MultiWriter(dst, h), f, o.Size); err != nil {
 		return err
 	}
@@ -254,43 +279,76 @@ func (o LFSObject) copy(dst io.Writer, f *os.File) error {
 	if err != nil || !sameFile(&before, &after) || fmt.Sprintf("%x", h.Sum(nil)) != o.OID {
 		return errors.New("Git LFS payload changed or SHA-256 mismatch")
 	}
+	if looksLikePointer(small.Bytes()) {
+		return errors.New("Git LFS payload itself looks like a pointer")
+	}
 	return nil
 }
 
 // WriteTo streams only verified content to a staging file. The caller must
 // discard that file on any error, including a late checksum mismatch.
 func (o LFSObject) WriteTo(storage string, dst io.Writer) error {
-	f, err := o.open(storage)
-	if err != nil {
+	if err := o.writeStored(storage, dst, false); err != nil {
 		return fmt.Errorf("Git LFS object %s unavailable: %w", o.OID, err)
 	}
-	defer f.Close()
-	return o.copy(dst, f)
+	return nil
 }
 
 func (r *Repo) WriteLFS(o LFSObject, dst io.Writer) error {
-	f, err := o.open(r.media())
-	if err != nil {
+	if err := o.writeStored(r.media(), dst, true); err != nil {
 		return fmt.Errorf("private Git LFS object %s unavailable: %w", o.OID, err)
 	}
-	defer f.Close()
-	if _, err = fileStat(f); err != nil {
+	return nil
+}
+
+func (o LFSObject) writeStored(storage string, dst io.Writer, private bool) error {
+	f, err := o.open(storage, private)
+	if err != nil {
 		return err
 	}
-	return o.copy(dst, f)
+	defer f.Close()
+	before, err := mediaStat(f)
+	if err != nil {
+		return err
+	}
+	if err = o.copy(dst, f); err != nil {
+		return err
+	}
+	// An entire directory can move without changing the open file's
+	// metadata. Require the verified object to remain at its storage path.
+	current, err := o.open(storage, private)
+	if err != nil {
+		return errors.New("Git LFS object disappeared during verification")
+	}
+	defer current.Close()
+	after, err := mediaStat(current)
+	if err != nil || !sameFile(&before, &after) {
+		return errors.New("Git LFS object replaced during verification")
+	}
+	return nil
 }
 
 // Install atomically, without replacing an existing object or trusting a
 // cache hit by size alone. Sync newly created directories before publishing.
-func (o LFSObject) install(storage string, source func() (*os.File, error)) error {
-	if err := o.WriteTo(storage, io.Discard); !errors.Is(err, os.ErrNotExist) {
+func (o LFSObject) install(storage string, private bool, source func() (*os.File, error)) error {
+	err := o.writeStored(storage, io.Discard, private)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	present := err == nil
+	if present && private {
+		return nil
 	}
 	f, err := source()
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	// Even a valid ordinary cache hit might be a hard link to the private
+	// object. Opening the private source above checks its independence.
+	if present {
+		return nil
+	}
 	name := o.path(storage)
 	dir := filepath.Dir(name)
 	if err = makeMediaDir(dir); err != nil {
@@ -310,7 +368,7 @@ func (o LFSObject) install(storage string, source func() (*os.File, error)) erro
 	}
 	err = unix.Renameat2(unix.AT_FDCWD, tmp.Name(), unix.AT_FDCWD, name, unix.RENAME_NOREPLACE)
 	if errors.Is(err, os.ErrExist) {
-		return o.WriteTo(storage, io.Discard)
+		return o.writeStored(storage, io.Discard, private)
 	}
 	if err != nil {
 		return err
@@ -352,13 +410,26 @@ func makeMediaDir(dir string) error {
 	return makeMediaDir(dir)
 }
 
-func (r *Repo) sourceLFS(path string, o LFSObject, identity string, stub bool) (*os.File, error) {
+// A committed payload can appear at multiple paths. Resolve it once per
+// import, but keep every path as a possible source after ordinary LFS pruning.
+func mediaSources(objects map[string]LFSObject) map[LFSObject][]string {
+	sources := make(map[LFSObject][]string)
+	for path, o := range objects {
+		sources[o] = append(sources[o], path)
+	}
+	for _, paths := range sources {
+		sort.Strings(paths)
+	}
+	return sources
+}
+
+func (r *Repo) sourceLFS(paths []string, o LFSObject, identity string, stub bool) (*os.File, error) {
 	if identity == "" || stub {
 		root, err := r.LFSStorage()
 		if err != nil {
 			return nil, err
 		}
-		f, err := o.open(root)
+		f, err := o.open(root, false)
 		if err == nil || !errors.Is(err, os.ErrNotExist) {
 			return f, err
 		}
@@ -366,6 +437,26 @@ func (r *Repo) sourceLFS(path string, o LFSObject, identity string, stub bool) (
 			return nil, err
 		}
 	}
+	// Only import can offer alternatives. An edited file may have exactly
+	// the right size. Check its contents before ruling out later copies.
+	// The caller always verifies the chosen descriptor while streaming it.
+	for len(paths) > 1 {
+		f, err := r.openMediaFile(paths[0], o, identity)
+		paths = paths[1:]
+		if err != nil {
+			continue
+		}
+		if err = o.copy(io.Discard, f); err == nil {
+			if _, err = f.Seek(0, io.SeekStart); err == nil {
+				return f, nil
+			}
+		}
+		f.Close()
+	}
+	return r.openMediaFile(paths[0], o, identity)
+}
+
+func (r *Repo) openMediaFile(path string, o LFSObject, identity string) (*os.File, error) {
 	f, err := r.openFile(path, true, false)
 	if err != nil {
 		return nil, err
@@ -381,38 +472,46 @@ func (r *Repo) sourceLFS(path string, o LFSObject, identity string, stub bool) (
 	return f, nil
 }
 
-func (r *Repo) retainLFS(source *Repo, path string, o LFSObject, identity string, stub bool) error {
-	err := o.install(r.media(), func() (*os.File, error) { return source.sourceLFS(path, o, identity, stub) })
+func (r *Repo) retainLFS(source *Repo, paths []string, o LFSObject, identity string, stub bool) error {
+	err := o.install(r.media(), true, func() (*os.File, error) { return source.sourceLFS(paths, o, identity, stub) })
 	if err != nil {
-		return fmt.Errorf("%w. Git LFS object %s for %q is missing or invalid. Fetch or restore the matching object before retrying: %v", ErrUnsupportedCheckout, o.OID, path, err)
+		return fmt.Errorf("%w. Git LFS object %s for %q is missing or invalid. Fetch or restore the matching object before retrying: %v", ErrUnsupportedCheckout, o.OID, paths[0], err)
 	}
 	return nil
 }
 
 // ExportLFS copies exactly one reviewed object into the ordinary cache.
 func (r *Repo) ExportLFS(storage string, o LFSObject) error {
-	return o.install(storage, func() (*os.File, error) { return o.open(r.media()) })
+	if err := o.install(storage, false, func() (*os.File, error) { return o.open(r.media(), true) }); err != nil {
+		return fmt.Errorf("export Git LFS object %s: %w", o.OID, err)
+	}
+	return nil
 }
 
 var errMissingMedia = errors.New("missing or corrupt private Git LFS payload")
 
-func (r *Repo) verifyMedia(rev string, verified map[LFSObject]bool) error {
+// One result per payload per audit. A large damaged object shared across
+// many pins must not be rehashed for each pin. A new audit starts fresh.
+type mediaAudit map[LFSObject]error
+
+func (r *Repo) verifyMedia(rev string, checked mediaAudit) error {
 	objects, err := r.LFSObjects(rev)
 	if err != nil {
 		return err
 	}
-	return r.verifyObjects(objects, verified)
+	return r.verifyObjects(objects, checked)
 }
 
-func (r *Repo) verifyObjects(objects map[string]LFSObject, verified map[LFSObject]bool) error {
+func (r *Repo) verifyObjects(objects map[string]LFSObject, checked mediaAudit) error {
 	for path, o := range objects {
-		if verified[o] {
-			continue
+		err, seen := checked[o]
+		if !seen {
+			err = r.WriteLFS(o, io.Discard)
+			checked[o] = err
 		}
-		if err := r.WriteLFS(o, io.Discard); err != nil {
+		if err != nil {
 			return fmt.Errorf("%w for %q (%s): %v", errMissingMedia, path, o.OID, err)
 		}
-		verified[o] = true
 	}
 	return nil
 }
@@ -460,7 +559,7 @@ func (r *Repo) CheckLFSPointer(path string, o LFSObject) error {
 	if err := r.WriteLFS(o, io.Discard); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := r.sourceLFS(path, o, "", true)
+	f, err := r.sourceLFS([]string{path}, o, "", true)
 	if err != nil {
 		return fmt.Errorf("Git LFS object %s for %q unavailable. Fetch the object before checkpointing", o.OID, path)
 	}

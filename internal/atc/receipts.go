@@ -34,7 +34,7 @@ func activeInput(id int64, raw, key string, recipient bool) (Input, error) {
 }
 
 func (a *App) verifyActiveJobs() error {
-	rows, err := a.db.Query("SELECT id,input,key," + activeJob + " FROM jobs WHERE status IN ('queued','running')")
+	rows, err := a.db.Query("SELECT id,input,key,result IS NOT NULL," + activeJob + " FROM jobs WHERE status IN ('queued','running')")
 	if err != nil {
 		return err
 	}
@@ -42,12 +42,28 @@ func (a *App) verifyActiveJobs() error {
 	for rows.Next() {
 		var id int64
 		var raw, key string
-		var live bool
-		if err = rows.Scan(&id, &raw, &key, &live); err != nil {
+		var live, dispatched bool
+		if err = rows.Scan(&id, &raw, &key, &dispatched, &live); err != nil {
 			return err
 		}
 		if _, err = activeInput(id, raw, key, live); err != nil {
 			return err
+		}
+		if dispatched {
+			continue
+		}
+		if issue := a.unusedJobLogs(id); issue != nil {
+			// A live runner may have dispatched since the read snapshot.
+			// Only report the log if this job still lacks a dispatch marker.
+			var same bool
+			err = a.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND result IS NULL
+				AND status IN ('queued','running'))`, id).Scan(&same)
+			if err != nil {
+				return err
+			}
+			if same {
+				return issue
+			}
 		}
 	}
 	return rows.Err()
@@ -100,6 +116,7 @@ func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
 			r.Status == "queued" && result != nil || !in.matchesKey(key, input) {
 			return malformed()
 		}
+		r.input, r.submitted = &in, submitted
 		return r, nil
 	}
 	var rec Receipt

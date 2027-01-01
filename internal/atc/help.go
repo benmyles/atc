@@ -139,7 +139,8 @@ var commandHelp = map[string]helpEntry{
 	"reconcile": {"reconcile (--preview | --apply PLAN) [--request-id ID]", "Inspect external drift and preserve protected changes. " + approvalHelp},
 	"recover":   {"recover [--preview | --apply PLAN]", "Inspect interrupted work before deciding whether to resume or retire it. " + approvalHelp},
 	"check": {"check PROFILE [--task ID | --stack ID | --each | --workspace | --checkpoint TASK.N | --export ID] [--wait] [--final]",
-		"Run one trusted profile on a pinned revision. The default target is the integrated workspace.\n" +
+		"Run a trusted [checks.NAME] profile on a pinned revision. Use atc quick for [quick] on live files.\n" +
+			"The default target is the integrated workspace.\n" +
 			"Example   atc check all --task 2 --wait\n" +
 			"Use --each for separate task checks. Use --final only for workspace or export. It waits for completion.\n" +
 			"Resolve drafts and claims before atc check all --workspace --final."},

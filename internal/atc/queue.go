@@ -19,7 +19,10 @@ import (
 )
 
 type Request struct {
-	recipe     string
+	// Pending requests keep the original input and submission time for
+	// runner wakeup and cancellation. Only receipts expose them publicly.
+	input      *Input
+	submitted  int64
 	ID         int64    `json:"id"`
 	Job        int64    `json:"job"`
 	Worker     string   `json:"worker"`
@@ -61,19 +64,11 @@ func (a *App) checkCommand(o options) (M, error) {
 		}
 		// Submission has already committed. Include request IDs even when
 		// process creation fails. 'atc run' can always drain durable work.
-		if err = a.wake(requests[0].recipe); err != nil {
+		if err = a.wake(requests[0].input.Recipe.Digest); err != nil {
 			return M{"requests": requests}, missing("requests retained; run atc run: %v", err)
 		}
 		if o.has("wait") || o.has("final") {
-			for i, r := range requests {
-				rr, e := a.wait(r.ID)
-				if rr.ID != 0 {
-					requests[i] = rr
-				}
-				if e != nil && err == nil {
-					err = e
-				}
-			}
+			err = a.waitRequests(requests)
 		}
 		if err == nil && len(pending) > 0 {
 			err = missing("some tasks are untested: %s", strings.Join(pending, ", "))
@@ -122,11 +117,12 @@ func (a *App) checkCommand(o options) (M, error) {
 	case "cancel":
 		return a.cancel(id)
 	case "wait":
-		r, err := a.wait(id)
-		if r.ID == 0 {
+		requests := []Request{{ID: id}}
+		err := a.waitRequests(requests)
+		if requests[0].Job == 0 {
 			return nil, err
 		}
-		return requestsReply([]Request{r}, nil), err
+		return requestsReply(requests, nil), err
 	case "logs":
 		return a.logs(id, o)
 	case "receipt":
@@ -137,7 +133,12 @@ func (a *App) checkCommand(o options) (M, error) {
 		if r.Receipt == nil {
 			return M{"request": r}, missing("request %d is %s", id, r.Status)
 		}
-		return M{"receipt": r.Receipt, "applicable": r.Applicable, "outdated": r.Outdated}, nil
+		s, err := a.load()
+		if err != nil {
+			return nil, err
+		}
+		outdated := a.applicable(s, *r.Receipt)
+		return M{"receipt": r.Receipt, "applicable": outdated == "", "outdated": outdated}, nil
 	}
 	return nil, bad("unknown queue command")
 }
@@ -236,9 +237,11 @@ func (a *App) enqueue(o options) ([]Request, []string, error) {
 			// same immutable execution, without sharing a request ID.
 			err = sql.ErrNoRows
 			if !in.Final {
-				var raw string
-				var live bool
-				err = tx.QueryRow("SELECT id,status,input,"+activeJob+" FROM jobs WHERE key=? AND status IN ('queued','running') ORDER BY id LIMIT 1", key).Scan(&id, &status, &raw, &live)
+				var raw, log string
+				var attempt int
+				var live, dispatched bool
+				err = tx.QueryRow(`SELECT id,status,input,attempts,coalesce(log,''),result IS NOT NULL,`+activeJob+`
+					FROM jobs WHERE key=? AND status IN ('queued','running') ORDER BY id LIMIT 1`, key).Scan(&id, &status, &raw, &attempt, &log, &dispatched, &live)
 				if err == nil {
 					old, e := activeInput(id, raw, key, live)
 					if e != nil {
@@ -247,6 +250,10 @@ func (a *App) enqueue(o options) ([]Request, []string, error) {
 					if old.executionKey() != key {
 						return inconsistent(fmt.Sprintf("job %d differs from the requested execution", id))
 					}
+					if e = a.checkAttemptLog(id, attempt, log, status, dispatched); e != nil {
+						return e
+					}
+					in = old
 				}
 			}
 			if err == sql.ErrNoRows {
@@ -268,6 +275,9 @@ func (a *App) enqueue(o options) ([]Request, []string, error) {
 				if id, e = res.LastInsertId(); e != nil {
 					return e
 				}
+				if e = a.unusedJobLogs(id); e != nil {
+					return e
+				}
 			} else if err != nil {
 				return err
 			}
@@ -279,7 +289,7 @@ func (a *App) enqueue(o options) ([]Request, []string, error) {
 			if e != nil {
 				return e
 			}
-			requests = append(requests, Request{ID: rid, Job: id, Worker: a.worker, Status: status, Commit: in.Commit, Selector: in.Selector, Task: in.Task, recipe: in.Recipe.Digest})
+			requests = append(requests, Request{ID: rid, Job: id, Worker: a.worker, Status: status, Commit: in.Commit, Selector: in.Selector, Task: in.Task, input: &in, submitted: when})
 			if e = a.record(tx, "check", in.Task, fmt.Sprintf("request %d job %d %s %s", rid, id, in.Recipe.Profile, in.Commit)); e != nil {
 				return e
 			}
@@ -306,6 +316,46 @@ func (a *App) wake(recipes ...string) error {
 	}
 	return cmd.Process.Release()
 }
+
+// A worker can advance an earlier tip, or a retained payload can go
+// missing, while a later check is still running. Keep the original
+// outcomes and assess the whole reply against one workspace snapshot
+// after the last wait.
+func (a *App) waitRequests(requests []Request) error {
+	var firstErr error
+	resolved := make([]Request, len(requests))
+	for i, item := range requests {
+		r, err := a.wait(item.ID)
+		resolved[i] = r
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// Recheck the caller's session before returning any new receipts.
+	s, err := a.load()
+	if err != nil {
+		return err
+	}
+	for i, item := range resolved {
+		if item.ID == 0 {
+			continue
+		}
+		requests[i] = item
+		r := &requests[i]
+		if r.Receipt == nil {
+			continue
+		}
+		r.Outdated = a.applicable(s, *r.Receipt)
+		r.Applicable = r.Outdated == ""
+		// An explicit cancellation is terminal even if later edits
+		// also make the input obsolete. Keep drift in the receipt view.
+		if r.Receipt.Input.Final && !r.Applicable && r.Receipt.Result.Outcome != "canceled" {
+			return failure(stale, "final no longer applies: %s", r.Outdated)
+		}
+	}
+	return firstErr
+}
+
 func (a *App) wait(id int64) (Request, error) {
 	watch := watchReceipts(a.dir)
 	defer watch.close()
@@ -317,11 +367,6 @@ func (a *App) wait(id int64) (Request, error) {
 			return Request{}, err
 		}
 		if r.Receipt != nil {
-			// An explicit cancellation is terminal even if later edits
-			// also make the input obsolete. Keep drift in the receipt view.
-			if r.Receipt.Input.Final && !r.Applicable && r.Receipt.Result.Outcome != "canceled" {
-				return r, failure(stale, "final no longer applies: %s", r.Outdated)
-			}
 			return r, r.Receipt.err()
 		}
 		if time.Since(last) > time.Second {
@@ -369,18 +414,7 @@ func (a *App) request(id int64) (Request, error) {
 	if err == sql.ErrNoRows {
 		return r, bad("unknown request %d", id)
 	}
-	if err != nil {
-		return r, err
-	}
-	if r.Receipt != nil {
-		s, e := a.load()
-		if e != nil {
-			return r, e
-		}
-		r.Outdated = a.applicable(s, *r.Receipt)
-		r.Applicable = r.Outdated == ""
-	}
-	return r, nil
+	return r, err
 }
 func (a *App) cancel(id int64) (M, error) {
 	err := a.tx(func(tx *sql.Tx) error {
@@ -389,32 +423,29 @@ func (a *App) cancel(id int64) (M, error) {
 				return err
 			}
 		}
-		var raw, worker string
-		var submitted, job int64
-		var completed sql.NullString
-		err := tx.QueryRow(`SELECT j.input,j.id,r.worker,r.submitted,r.receipt FROM requests r JOIN jobs j ON j.id=r.job WHERE r.id=?`, id).Scan(&raw, &job, &worker, &submitted, &completed)
+		// A missing receipt does not prove the request is still pending.
+		// Reclassifying a finished job could hide the latest failure.
+		pending, err := scanRequest(tx.QueryRow(requestRecords+" WHERE r.id=?", id))
 		if err == sql.ErrNoRows {
 			return bad("unknown request %d", id)
 		}
 		if err != nil {
 			return err
 		}
-		if completed.Valid {
+		if pending.Receipt != nil {
 			return conflict("request %d already finished", id)
 		}
-		if a.worker != worker && a.worker != "lead" {
+		if a.worker != pending.Worker && a.worker != "lead" {
 			return conflict("only the requester or lead can cancel a check")
 		}
-		r := Receipt{Request: id, Worker: worker, Job: job, Submitted: submitted, Finished: now(), Result: runner.Result{Outcome: "canceled", ExitCode: -1, Validation: "request canceled"}}
-		if err = json.Unmarshal([]byte(raw), &r.Input); err != nil {
-			return err
-		}
+		r := Receipt{Request: id, Worker: pending.Worker, Job: pending.Job, Submitted: pending.submitted, Input: *pending.input,
+			Finished: now(), Result: runner.Result{Outcome: "canceled", ExitCode: -1, Validation: "request canceled"}}
 		if _, err = tx.Exec("UPDATE requests SET canceled=?,receipt=? WHERE id=?", r.Finished, encode(r), id); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(`UPDATE jobs SET status=CASE WHEN status='queued' THEN 'canceled' ELSE 'canceling' END,
             finished=CASE WHEN status='queued' THEN ? ELSE finished END
-            WHERE id=? AND NOT EXISTS (SELECT 1 FROM requests WHERE job=? AND canceled IS NULL)`, r.Finished, job, job); err != nil {
+            WHERE id=? AND NOT EXISTS (SELECT 1 FROM requests WHERE job=? AND canceled IS NULL)`, r.Finished, r.Job, r.Job); err != nil {
 			return err
 		}
 		return a.record(tx, "cancel", r.Input.Task, fmt.Sprintf("request %d", id))
@@ -424,6 +455,9 @@ func (a *App) cancel(id int64) (M, error) {
 	}
 	return M{"canceled": id}, nil
 }
+
+const dispatchMarker = `{"phase":"executing"}`
+
 func (a *App) drain() (int, error) {
 	lock, err := acquire(filepath.Join(a.dir, "queue.lock"), true)
 	if err != nil {
@@ -462,7 +496,9 @@ func (a *App) drain() (int, error) {
 		fault("runner-dequeued")
 		// Mark potential execution before entering the supervisor. If a
 		// command could have run, recovery never reissues it automatically.
-		res, err := a.db.Exec("UPDATE jobs SET result=? WHERE id=? AND status='running' AND input=? AND key=? AND result IS NULL AND "+hasRecipient, encode(M{"phase": "executing"}), j.ID, j.raw, j.key)
+		res, err := a.db.Exec(`UPDATE jobs SET result=? WHERE id=? AND status='running' AND input=? AND key=?
+			AND attempts=? AND started=? AND log=? AND finished IS NULL AND result IS NULL AND `+hasRecipient,
+			dispatchMarker, j.ID, j.raw, j.key, j.Attempt, j.Start, j.Log)
 		if err != nil {
 			return n, err
 		}
@@ -482,7 +518,7 @@ func (a *App) drain() (int, error) {
 		}
 		rec := a.execute(j)
 		fault("runner-ambiguous")
-		if err = a.complete(rec); err != nil {
+		if err = a.complete(j, rec, true); err != nil {
 			return n, err
 		}
 		fault("runner-finished")
@@ -515,8 +551,8 @@ func (a *App) resumeQueue() error {
 		if j.Input, err = activeInput(j.ID, j.raw, j.key, live); err != nil {
 			return err
 		}
-		if j.Log != a.jobLog(j.ID, j.Attempt) {
-			return inconsistent(fmt.Sprintf("interrupted job %d has a mismatched log path", j.ID))
+		if err = a.checkAttemptLog(j.ID, j.Attempt, j.Log, status, dispatched); err != nil {
+			return err
 		}
 		fault("runner-recovery-selected")
 		if !j.canReopen(dispatched) {
@@ -535,7 +571,7 @@ func (a *App) resumeQueue() error {
 			if j.Input.Final {
 				r.Stale = "final interrupted; no retry"
 			}
-			if err = a.complete(r); err != nil {
+			if err = a.complete(j, r, dispatched); err != nil {
 				return err
 			}
 		} else if err = a.tx(func(tx *sql.Tx) error {
@@ -552,8 +588,11 @@ func (a *App) resumeQueue() error {
 		}
 	}
 }
+
+const maxJobAttempts = 2
+
 func (j execution) canReopen(dispatched bool) bool {
-	return !dispatched && !j.Input.Final && j.Attempt < 2
+	return !dispatched && !j.Input.Final && j.Attempt < maxJobAttempts
 }
 
 func requiresEnvironment(job int64, cause error) error {
@@ -568,7 +607,7 @@ func (a *App) dequeue() (execution, error) {
 		var j execution
 		pinned := os.Getenv("ATC_RUN_RECIPE")
 		var retained error
-		rows, err := a.db.Query(`SELECT id,input,attempts,key,`+activeJob+` FROM jobs WHERE status='queued'
+		rows, err := a.db.Query(`SELECT id,input,attempts,key,coalesce(log,''),`+activeJob+` FROM jobs WHERE status='queued'
             ORDER BY CASE WHEN submitted<? THEN -1 ELSE priority END,id`, now()-300000)
 		if err != nil {
 			return j, err
@@ -576,7 +615,7 @@ func (a *App) dequeue() (execution, error) {
 		for rows.Next() {
 			var c execution
 			var live bool
-			if err = rows.Scan(&c.ID, &c.raw, &c.Attempt, &c.key, &live); err != nil {
+			if err = rows.Scan(&c.ID, &c.raw, &c.Attempt, &c.key, &c.Log, &live); err != nil {
 				rows.Close()
 				return j, err
 			}
@@ -584,7 +623,10 @@ func (a *App) dequeue() (execution, error) {
 				rows.Close()
 				return j, err
 			}
-			if pinned != "" && pinned == c.Input.Recipe.Digest {
+			// The submitting runner must record a stale final if its
+			// toolchain changed in the queue. Ordinary jobs still need
+			// a compatible runtime before consuming an attempt.
+			if c.Input.Final && pinned != "" && pinned == c.Input.Recipe.Digest {
 				j = c
 				break
 			}
@@ -609,6 +651,9 @@ func (a *App) dequeue() (execution, error) {
 		}
 		if j.ID == 0 {
 			return j, retained
+		}
+		if err = a.checkAttemptLog(j.ID, j.Attempt, j.Log, "queued", false); err != nil {
+			return j, err
 		}
 		j.Attempt++
 		j.Start = now()
@@ -677,7 +722,7 @@ func (a *App) execute(j execution) Receipt {
 	r.Finished = now()
 	return r
 }
-func (a *App) complete(r Receipt) error {
+func (a *App) complete(j execution, r Receipt, dispatched bool) error {
 	return a.tx(func(tx *sql.Tx) error {
 		s, err := a.read(tx)
 		if err != nil {
@@ -706,6 +751,31 @@ func (a *App) complete(r Receipt) error {
 		}
 		if err = rows.Close(); err != nil {
 			return err
+		}
+		// Requesters may join or withdraw during execution. Losing all
+		// request rows is different from an explicit last cancellation.
+		// Compare the reserved attempt before recording any receipts.
+		from, to := "running", "finished"
+		if len(recipients) == 0 {
+			from, to = "canceling", "canceled"
+		}
+		var marker any
+		if dispatched {
+			marker = dispatchMarker
+		}
+		res, err := tx.Exec(`UPDATE jobs SET status=?,finished=?,result=?
+			WHERE id=? AND status=? AND input=? AND key=? AND attempts=? AND started=? AND log=?
+			AND finished IS NULL AND result IS ?
+			AND EXISTS (SELECT 1 FROM requests WHERE job=jobs.id)
+			AND NOT EXISTS (SELECT 1 FROM requests WHERE job=jobs.id AND (receipt IS NULL)<>(canceled IS NULL))`,
+			to, r.Finished, encode(r), j.ID, from, j.raw, j.key, j.Attempt, j.Start, j.Log, marker)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return inconsistent(fmt.Sprintf("job %d changed before receipt publication", j.ID))
 		}
 		historical := current(s, r.Input) != ""
 		// Each requester gets its own receipt. Alert the current owner
@@ -745,12 +815,7 @@ func (a *App) complete(r Receipt) error {
 				notify = ""
 			}
 		}
-		status := "finished"
-		if len(recipients) == 0 {
-			status = "canceled"
-		}
-		_, err = tx.Exec("UPDATE jobs SET status=?,finished=?,result=? WHERE id=?", status, r.Finished, encode(r), r.Job)
-		return err
+		return nil
 	})
 }
 

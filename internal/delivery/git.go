@@ -80,6 +80,41 @@ func (g git) read(args ...string) (string, error) {
 	return g.run("", args...)
 }
 
+// Ordinary checkout filters and uploads see global and system configuration.
+// Resolve their cache from that same configuration without invoking git-lfs.
+func deliveryStorage(r *gitstore.Repo) (string, error) {
+	name, err := git(r.Root).read("config", "--default=", "--get", "lfs.storage")
+	if err != nil {
+		return "", err
+	}
+	return r.ResolveLFSStorage(name)
+}
+
+// Even an empty tracked file can run a filter although it has no LFS object.
+func checkLFSPolicy(cfg string) error {
+	// Later single-valued settings supersede earlier ones, including
+	// system or global filters replaced by git lfs install --local.
+	filters := make(map[string]string)
+	for record := range strings.SplitSeq(cfg, "\x00") {
+		key, value, _ := strings.Cut(record, "\n")
+		switch key {
+		case "filter.lfs.clean", "filter.lfs.process", "filter.lfs.smudge":
+			filters[key] = value
+		default:
+			if strings.HasPrefix(key, "lfs.extension.") &&
+				(strings.HasSuffix(key, ".clean") || strings.HasSuffix(key, ".smudge")) {
+				return errors.New("Git LFS extension transforms require separate review")
+			}
+		}
+	}
+	for key, command := range filters {
+		if !gitstore.StandardLFSDriver(key, command) {
+			return errors.New("only standard Git LFS filter commands are supported for delivery")
+		}
+	}
+	return nil
+}
+
 func (g git) branch(name string) error {
 	if name == "" || strings.HasPrefix(name, "refs/") || !utf8.ValidString(name) {
 		return errors.New("supply a short branch name")
@@ -120,6 +155,9 @@ func (g git) policy() (Policy, error) {
 	p := Policy{Hooks: []string{}}
 	cfg, err := g.read("config", "--null", "--list", "--includes")
 	if err != nil {
+		return p, err
+	}
+	if err := checkLFSPolicy(cfg); err != nil {
 		return p, err
 	}
 	signing, err := g.read("config", "--bool", "--default=false", "--get", "commit.gpgSign")
@@ -179,7 +217,7 @@ func (g git) policy() (Policy, error) {
 }
 
 // A relative hooks path is evaluated inside the new checkout. Verify that Git
-// will see exactly the reviewed hooks there before worktree add can execute a
+// will see exactly the reviewed hooks there before checkout can execute a
 // post-checkout hook. In particular, never treat a missing local installation
 // as permission to bypass the project's hooks.
 func (g git) relativeHooks(r *gitstore.Repo, base string, steps []Step) error {
@@ -194,7 +232,7 @@ func (g git) relativeHooks(r *gitstore.Repo, base string, steps []Step) error {
 	reviewed := make(map[string]gitstore.Entry)
 	for _, name := range hookNames {
 		path := filepath.Join(dir, name)
-		c, err := r.Capture(path)
+		c, err := r.CaptureAs(path, false)
 		if err != nil {
 			return err
 		}
@@ -213,6 +251,19 @@ func (g git) relativeHooks(r *gitstore.Repo, base string, steps []Step) error {
 		for path, expected := range reviewed {
 			if entries[path] != expected {
 				return fmt.Errorf("hook %q differs between the live checkout and the proposed export", path)
+			}
+		}
+		if len(entries) != 0 {
+			// Even when the live hook is itself a pointer, checkout can
+			// expand it and run different bytes before ATC regains control.
+			media, err := r.LFSObjects(revision)
+			if err != nil {
+				return err
+			}
+			for path := range entries {
+				if _, ok := media[path]; ok {
+					return fmt.Errorf("hook %q cannot use Git LFS in a review checkout", path)
+				}
 			}
 		}
 	}

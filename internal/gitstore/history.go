@@ -49,6 +49,23 @@ func (r *Repo) Blob(oid string) ([]byte, error) {
 
 func pinRef(oid string) string { return "refs/atc/pins/" + oid }
 
+const pinFormat = "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)"
+
+func directPinID(line string) (string, bool) {
+	fields := strings.Split(line, "\x00")
+	if len(fields) != 4 || !validOID(fields[1]) || fields[0] != pinRef(fields[1]) || fields[2] != "commit" || fields[3] != "" {
+		return "", false
+	}
+	return fields[1], true
+}
+
+// Git may report a filesystem symlink to an external ref as a direct
+// reference, with an empty %(symref). Packed pins have no loose file.
+func (r *Repo) validPinPath(oid string) bool {
+	info, err := os.Lstat(filepath.Join(r.Store, pinRef(oid)))
+	return errors.Is(err, os.ErrNotExist) || err == nil && info.Mode().IsRegular()
+}
+
 // Pin is create-only. A competing write or a lost reply is harmless only if
 // the exact direct ref and promised commit are already readable.
 func (r *Repo) Pin(oid string) error {
@@ -69,8 +86,11 @@ func (r *Repo) Pin(oid string) error {
 	if err != nil {
 		return err
 	}
-	if err := r.verifyObjects(objects, map[LFSObject]bool{}); err != nil {
+	if err := r.verifyObjects(objects, mediaAudit{}); err != nil {
 		return err
+	}
+	if !r.validPinPath(oid) {
+		return errors.New("redirected or inaccessible private pin")
 	}
 	_, err = cmd.run("update-ref", "--no-deref", pinRef(oid), oid, strings.Repeat("0", len(oid)))
 	info, verify := r.directPins([]string{oid})
@@ -85,20 +105,24 @@ func (r *Repo) Pin(oid string) error {
 func (r *Repo) directPins(ids []string) (map[string]bool, error) {
 	var refs strings.Builder
 	for _, oid := range ids {
+		if !r.validPinPath(oid) {
+			continue
+		}
 		refs.WriteString(pinRef(oid))
 		refs.WriteByte('\n')
 	}
+	if refs.Len() == 0 {
+		return map[string]bool{}, nil
+	}
 	cmd := command{dir: r.Store, input: []byte(refs.String())}
-	info, err := cmd.line("for-each-ref", "--stdin",
-		"--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)")
+	info, err := cmd.line("for-each-ref", "--stdin", pinFormat)
 	if err != nil {
 		return nil, fmt.Errorf("inspect private pins: %w", err)
 	}
 	found := make(map[string]bool, len(ids))
 	for _, line := range strings.Split(info, "\n") {
-		fields := strings.Split(line, "\x00")
-		if len(fields) == 4 && fields[0] == pinRef(fields[1]) && fields[2] == "commit" && fields[3] == "" {
-			found[fields[1]] = true
+		if oid, ok := directPinID(line); ok {
+			found[oid] = true
 		}
 	}
 	return found, nil
@@ -114,12 +138,13 @@ func (r *Repo) reachable(ids []string) error {
 }
 
 func (r *Repo) Verify(oid string) error {
-	broken, err := r.AuditPins([]string{oid})
+	checked := mediaAudit{}
+	broken, err := r.auditPins([]string{oid}, checked)
 	if err != nil {
 		return err
 	}
 	if len(broken) != 0 {
-		if err := r.verifyMedia(oid, map[LFSObject]bool{}); errors.Is(err, errMissingMedia) {
+		if err := r.verifyMedia(oid, checked); errors.Is(err, errMissingMedia) {
 			return err
 		}
 		return fmt.Errorf("missing, mismatched or incomplete private pin %s", oid)
@@ -131,6 +156,10 @@ func (r *Repo) Verify(oid string) error {
 // mismatched refs. Check the healthy case with just one reference query and
 // one traversal of the shared object graph. Never repair a pin here.
 func (r *Repo) AuditPins(oids []string) ([]string, error) {
+	return r.auditPins(oids, mediaAudit{})
+}
+
+func (r *Repo) auditPins(oids []string, checked mediaAudit) ([]string, error) {
 	if err := r.checkStore(false); err != nil {
 		return nil, err
 	}
@@ -149,7 +178,6 @@ func (r *Repo) AuditPins(oids []string) ([]string, error) {
 	if err := r.auditBatch(ids, &broken); err != nil {
 		return nil, err
 	}
-	verified := map[LFSObject]bool{}
 	missing := map[string]bool{}
 	for _, oid := range broken {
 		missing[oid] = true
@@ -166,7 +194,7 @@ func (r *Repo) AuditPins(oids []string) ([]string, error) {
 				return nil, err
 			}
 		}
-		if err := r.verifyObjects(objects, verified); err != nil {
+		if err := r.verifyObjects(objects, checked); err != nil {
 			broken = append(broken, oid)
 		}
 	}
@@ -219,13 +247,17 @@ func (r *Repo) Fsck() error {
 	if err != nil {
 		return fmt.Errorf("private Git integrity check failed: %w", err)
 	}
-	refs, err := (command{dir: r.Store}).line("for-each-ref", "--format=%(objectname)", "refs/atc/pins/")
-	if err != nil {
+	refs, err := (command{dir: r.Store}).line("for-each-ref", pinFormat, "refs/atc/pins/")
+	if err != nil || refs == "" {
 		return err
 	}
-	verified := map[LFSObject]bool{}
-	for _, oid := range strings.Fields(refs) {
-		if err = r.verifyMedia(oid, verified); err != nil {
+	checked := mediaAudit{}
+	for _, line := range strings.Split(refs, "\n") {
+		oid, ok := directPinID(line)
+		if !ok || !r.validPinPath(oid) {
+			return errors.New("mismatched or redirected private pin")
+		}
+		if err = r.verifyMedia(oid, checked); err != nil {
 			return err
 		}
 	}
@@ -428,7 +460,7 @@ func (r *Repo) Commit(parent string, selection map[string]Captured, message stri
 	}
 	for path, c := range selection {
 		if c.LFS != nil && c.Identity != "" {
-			if err := r.retainLFS(r, path, *c.LFS, c.Identity, c.Pointer); err != nil {
+			if err := r.retainLFS(r, []string{path}, *c.LFS, c.Identity, c.Pointer); err != nil {
 				return "", err
 			}
 		}
@@ -645,6 +677,30 @@ func (r *Repo) replay(oldParent, oldTip, newParent, message string) (string, err
 	tree, err := r.mergeTree(oldParent, newParent, oldTip)
 	if err != nil {
 		return "", err
+	}
+	// A parent can switch the meaning of an identical blob by changing
+	// attributes alone. Preserve the old tip's projection of the reviewed
+	// contribution, even when the replay produces the expected Git tree.
+	empty, err := blobID(r.Format, nil)
+	if err != nil {
+		return "", err
+	}
+	regular := slices.DeleteFunc(paths, func(path string) bool {
+		e := entries[path]
+		return e.OID == "" || e.OID == empty || e.Mode == "120000"
+	})
+	previous, err := attributes(r.Store, oldTip, regular, true)
+	if err != nil {
+		return "", err
+	}
+	current, err := attributes(r.Store, tree, regular, true)
+	if err != nil {
+		return "", err
+	}
+	for _, path := range regular {
+		if previous[path] != current[path] {
+			return "", fmt.Errorf("%w: restack changes Git LFS tracking for %q", ErrConflict, path)
+		}
 	}
 	if err := r.Validate(newParent, tree, selection); err != nil {
 		return "", fmt.Errorf("restack changes reviewed contribution: %w", err)

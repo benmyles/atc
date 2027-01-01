@@ -33,6 +33,23 @@ func (d *Draft) needsReview(se *Session, current gitstore.Entry) bool {
 		d.Session != se.ID || d.Worker != se.Worker || d.Task != se.Task || d.Generation < se.Generation
 }
 
+// A pointer and its expanded payload project to the same Git entry. A
+// worker reviewing one has not necessarily seen the other.
+func (d *Draft) needsLiveReview(se *Session, f gitstore.Captured) bool {
+	return d.needsReview(se, f.Entry) || d.ObservedLFS != lfsRepresentation(f)
+}
+
+func lfsRepresentation(f gitstore.Captured) string {
+	switch {
+	case f.Pointer:
+		return "pointer"
+	case f.LFS != nil:
+		return "expanded"
+	default:
+		return ""
+	}
+}
+
 func resource(path string) bool { return strings.HasPrefix(path, resourcePrefix) }
 func (a *App) paths(names, resources []string) ([]string, error) {
 	return a.resolvePaths(names, resources, a.repo.Path)
@@ -197,12 +214,25 @@ func (s *State) reviewBinding(se *Session, path string) string {
 // Keep the version actually read separate from the most recent change
 // notification. Older observations are just the embedded entry. A fresh
 // read replaces the stamp and clears the notification history.
-type readerStamp struct {
+type readVersion struct {
 	gitstore.Entry
-	Notified *gitstore.Entry `json:"notified,omitempty"`
+	LFS string `json:"lfs,omitempty"`
+}
+
+func versionOf(f gitstore.Captured) readVersion {
+	return readVersion{f.Entry, lfsRepresentation(f)}
+}
+
+type readerStamp struct {
+	readVersion
+	Notified *readVersion `json:"notified,omitempty"`
 }
 
 func observe(tx *sql.Tx, se *Session, path string, entry gitstore.Entry, binding string) error {
+	return observeVersion(tx, se, path, readVersion{Entry: entry}, binding)
+}
+
+func observeVersion(tx *sql.Tx, se *Session, path string, entry readVersion, binding string) error {
 	_, err := tx.Exec(`INSERT INTO observations(session,path,stamp,review) VALUES(?,?,?,?)
 		ON CONFLICT(session,path) DO UPDATE SET stamp=excluded.stamp, review=excluded.review
 		WHERE stamp<>excluded.stamp OR (excluded.review<>'' AND review<>excluded.review)`,
@@ -218,11 +248,19 @@ func (a *App) readFile(path string, include bool) (M, error) {
 	if err != nil {
 		return nil, err
 	}
+	entries, err := a.repo.Entries(s.Integration, []string{path})
+	if err != nil {
+		return nil, err
+	}
+	view, err := a.repo.ComparisonView(s.Integration, []string{path}, entries)
+	if err != nil {
+		return nil, err
+	}
 	var f gitstore.Captured
 	if include {
-		f, err = a.repo.ReadCapture(path)
+		f, err = view.ReadCapture(path)
 	} else {
-		f, err = a.repo.Capture(path)
+		f, err = view.Capture(path, false)
 	}
 	if err != nil {
 		return nil, err
@@ -258,7 +296,7 @@ func (a *App) readFile(path string, include bool) (M, error) {
 				}
 			}
 		}
-		return observe(tx, se, path, f.Entry, binding)
+		return observeVersion(tx, se, path, versionOf(f), binding)
 	})
 	if err != nil {
 		return nil, err
@@ -331,8 +369,7 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 		}
 	}
 	var entries map[string]gitstore.Entry
-	captured := map[string]gitstore.Entry{}
-	versions := map[string]string{}
+	captured := map[string]gitstore.Captured{}
 	if len(files) > 0 {
 		if err = a.checkBase(before); err != nil {
 			return nil, err
@@ -347,19 +384,24 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 		if err != nil {
 			return nil, err
 		}
+		view, err := a.repo.ComparisonView(before.Integration, files, entries)
+		if err != nil {
+			return nil, err
+		}
 		for _, p := range files {
-			f, e := a.repo.Capture(p)
+			f, e := view.MoveCapture(p, false)
 			if e != nil {
 				return nil, e
 			}
-			captured[p] = f.Entry
-			versions[p] = f.Identity
+			f.Data, f.Content = nil, nil
+			captured[p] = f
 		}
 		fault("claim-before-transaction")
 	}
 	var busy error
 	var lease int
 	var acquired []*Claim
+	var deadline leaseDeadline
 	err = a.changeChecked(func(tx *sql.Tx, s *State) error {
 		actual, err := a.sessionFor(s)
 		if err != nil {
@@ -413,7 +455,11 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 			if (old == nil) != (c == nil) || c != nil && (old.Generation != c.Generation || c.Expires <= now()) {
 				return conflict("claim changed during acquisition of %q", p)
 			}
-			if c != nil || resource(p) {
+			if c != nil {
+				deadline.beforeExtension(s, c)
+				continue
+			}
+			if resource(p) {
 				continue
 			}
 			for q := range s.Project.Preexisting {
@@ -431,7 +477,10 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 				if err = json.Unmarshal([]byte(stamp), &read); err != nil {
 					return err
 				}
-				if read.Entry != captured[p] {
+				// The checkpoint and hook observations in older stores carry
+				// only a Git entry. Draft approval always requires a read
+				// of the current representation, including on upgrade.
+				if read.Entry != captured[p].Entry || (read.LFS != "" || binding != "") && read.LFS != lfsRepresentation(captured[p]) {
 					return conflict("stale read of %q. Use atc --as %s read FILE, review the current contents and retry the entire claim group before editing", p, a.worker)
 				}
 			}
@@ -450,10 +499,10 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 				if e := s.checkMoveClaim(d, captured); e != nil {
 					return e
 				}
-				if d.needsReview(actual, captured[p]) && (!review || binding == "" || binding != s.reviewBinding(actual, p)) {
+				if d.needsLiveReview(actual, captured[p]) && (!review || binding == "" || binding != s.reviewBinding(actual, p)) {
 					return conflict("%q needs review. Run atc --as %s read FILE for each draft, inspect the current bytes, then use atc --as %s claim --review FILE... for the group", p, a.worker, a.worker)
 				}
-			} else if entries[p] != captured[p] {
+			} else if entries[p] != captured[p].Entry {
 				return conflict("unclaimed change at %q. Preserve the external edit and tell the lead. Claim a disjoint file before editing", p)
 			}
 		}
@@ -470,12 +519,13 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 				c = &Claim{Path: p, Session: se.ID, Worker: a.worker, Task: se.Task, Generation: group, Baseline: entries[p], Resource: resource(p)}
 				s.Claims[p] = c
 				if draft := s.Drafts[p]; draft != nil {
-					if proof := draft.Copy; proof != nil && proof.OID == draft.Observed.OID && (draft.Move != nil || captured[p] == draft.Observed) {
+					if proof := draft.Copy; proof != nil && (proof.OID == draft.Observed.OID || proof.OID == draft.ObservedAlternate) && (draft.Move != nil || captured[p].Entry == draft.Observed) {
 						c.Copy = proof
 					}
-					if review && captured[p] == draft.Observed && draft.Observed.OID != "" {
+					if review && captured[p].Entry == draft.Observed && draft.Observed.OID != "" {
 						entry := draft.Observed
 						c.ReviewedDraft = &entry
+						c.ReviewedAlternate = draft.ObservedAlternate
 					}
 					for _, origin := range resume[p] {
 						s.transferOrigin(c, origin)
@@ -485,7 +535,7 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 					// When the explicitly reviewed destination changed, its
 					// prior bytes already belong to this very source. Rebind
 					// that exact observation with the pair and retire it on save.
-					if m := c.Move; m != nil && m.To == p && m.Origin.OID == draft.Observed.OID {
+					if m := c.Move; m != nil && m.To == p && (m.Origin.OID == draft.Observed.OID || m.Origin.OID == draft.ObservedAlternate) {
 						s.rememberDraft(c, draft.Observed, true)
 					} else {
 						s.rememberDraft(previous, draft.Observed, false)
@@ -493,11 +543,11 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 					// A changed draft already required a fresh read and
 					// explicit review of this task's exact current bytes.
 					// They can be an earlier version at the very same path.
-					s.rememberDraft(c, captured[p], review || captured[p] == draft.Observed)
+					s.rememberDraft(c, captured[p].Entry, review || captured[p].Entry == draft.Observed)
 				}
 				delete(s.Drafts, p)
 			} else {
-				s.rememberDraft(c, captured[p], false)
+				s.rememberDraft(c, captured[p].Entry, false)
 			}
 			s.extendClaim(c, at, until)
 			acquired = append(acquired, c)
@@ -518,12 +568,13 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 		if busy != nil {
 			return nil
 		}
+		fault("claim-in-transaction")
 		for _, path := range files {
-			if e := a.repo.CheckFileVersion(path, versions[path]); e != nil {
+			if e := a.repo.CheckFileVersion(path, captured[path].Identity); e != nil {
 				return conflict("claim refused. %v. Read the files again and retry the complete group", e)
 			}
 		}
-		return checkLeases(acquired)
+		return deadline.check(acquired)
 	})
 	if err != nil {
 		return nil, err
@@ -544,17 +595,40 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 	return m, nil
 }
 
-// Keep the original claim objects through the transaction even after
-// removing them from the candidate state. A lease can expire while
-// preparing the records or checking the rest of the group.
-func checkLeases(claims []*Claim) error {
-	at := now()
+// Keep the earliest original deadline before extending a group, including
+// any linked move peer. An interrupted transaction cannot extend a lease
+// that expired while the new deadlines were being recorded.
+type leaseDeadline struct {
+	path    string
+	expires int64
+}
+
+func (d *leaseDeadline) include(c *Claim) {
+	if d.path == "" || c.Expires < d.expires {
+		d.path, d.expires = c.Path, c.Expires
+	}
+}
+
+func (d *leaseDeadline) beforeExtension(s *State, c *Claim) {
+	d.include(c)
+	if m := s.activeMove(c); m != nil {
+		d.include(s.Claims[m.From])
+		d.include(s.Claims[m.To])
+	}
+}
+
+func (d leaseDeadline) check(claims []*Claim) error {
 	for _, c := range claims {
-		if c.Expires <= at {
-			return conflict("claim expired on %q. Inspect status and review the draft before retrying", c.Path)
-		}
+		d.include(c)
+	}
+	if d.path != "" && d.expires <= now() {
+		return conflict("claim expired on %q. Inspect status and review the draft before retrying", d.path)
 	}
 	return nil
+}
+
+func checkLeases(claims []*Claim) error {
+	return leaseDeadline{}.check(claims)
 }
 
 func (a *App) owned(s *State, paths []string, gen int64) ([]*Claim, error) {
@@ -595,7 +669,8 @@ func (a *App) owned(s *State, paths []string, gen int64) ([]*Claim, error) {
 func (a *App) renew(paths []string, gen int64) (M, error) {
 	var updated []*Claim
 	var lease int
-	err := a.change(func(tx *sql.Tx, s *State) error {
+	var deadline leaseDeadline
+	err := a.changeChecked(func(tx *sql.Tx, s *State) error {
 		cs, err := a.owned(s, paths, gen)
 		if err != nil {
 			return err
@@ -609,11 +684,15 @@ func (a *App) renew(paths []string, gen int64) (M, error) {
 		until := se.Heartbeat + int64(lease)*1000
 		updated = cs
 		for _, c := range cs {
+			deadline.beforeExtension(s, c)
 			if peer := s.extendClaim(c, se.Heartbeat, until); peer != nil && !slices.Contains(cs, peer) {
 				updated = append(updated, peer)
 			}
 		}
 		return a.record(tx, "renew", se.Task, "lease renewed")
+	}, func() error {
+		fault("renew-in-transaction")
+		return deadline.check(updated)
 	})
 	if err != nil {
 		return nil, err
@@ -712,7 +791,7 @@ func (a *App) release(paths []string, gen int64, stop bool) (M, error) {
 	return a.finish(s, cs, "released", s.Sessions[a.worker])
 }
 func (a *App) finish(before *State, cs []*Claim, reason string, session *Session) (M, error) {
-	observed := map[string]gitstore.Entry{}
+	observed := map[string]gitstore.Captured{}
 	versions := map[string]string{}
 	unclear := map[string]bool{}
 	scope := cs
@@ -721,17 +800,32 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 	} else if reason == "expired" {
 		scope = before.expiryScope(cs)
 	}
+	var files []string
+	baselines := map[string]gitstore.Entry{}
 	for _, c := range scope {
 		if !c.Resource {
-			f, err := a.repo.Capture(c.Path)
-			if err != nil {
-				unclear[c.Path] = true
-			} else {
-				observed[c.Path] = f.Entry
-				versions[c.Path] = f.Identity
-			}
+			files = append(files, c.Path)
+			baselines[c.Path] = c.Baseline
 		}
 	}
+	view, viewErr := a.repo.ComparisonView(before.Integration, files, baselines)
+	for _, path := range files {
+		// An interruption still needs an inspectable draft if today's
+		// tracking rules or the file itself cannot be inspected.
+		if viewErr != nil {
+			unclear[path] = true
+			continue
+		}
+		f, err := view.MoveCapture(path, false)
+		if err != nil {
+			unclear[path] = true
+		} else {
+			f.Data, f.Content = nil, nil
+			observed[path] = f
+			versions[path] = f.Identity
+		}
+	}
+	a.resolveMovePointers(before, scope, observed)
 	var drafts []*Draft
 	released := []string{}
 	var voluntary []*Claim
@@ -796,9 +890,10 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 			if reason == "released" {
 				voluntary = append(voluntary, c)
 			}
-			if !c.Resource && (unclear[p] || c.Baseline != observed[p] || moves[p] != nil || c.MoveGroup != 0) {
+			if !c.Resource && (unclear[p] || c.Baseline != observed[p].Entry || moves[p] != nil || c.MoveGroup != 0) {
 				d := &Draft{Path: p, Session: c.Session, Task: c.Task, Worker: c.Worker, Generation: c.Generation,
-					Baseline: c.Baseline, Observed: observed[p], Review: reason != "released" || unclear[p] || moves[p] != nil || c.MoveGroup != 0, Reason: reason, Move: moves[p], moveReview: c.moveReview}
+					Baseline: c.Baseline, Observed: observed[p].Entry, ObservedLFS: lfsRepresentation(observed[p]), ObservedAlternate: observed[p].Alternate,
+					Review: reason != "released" || unclear[p] || moves[p] != nil || c.MoveGroup != 0, Reason: reason, Move: moves[p], moveReview: c.moveReview}
 				s.Drafts[p] = d
 				drafts = append(drafts, d)
 				if d.Review {
@@ -807,7 +902,7 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 					}
 				}
 			}
-			if err := a.free(tx, s, c, observed[p], reason); err != nil {
+			if err := a.freeVersion(tx, s, c, versionOf(observed[p]), reason); err != nil {
 				return err
 			}
 			released = append(released, p)
@@ -839,16 +934,20 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 	return M{"released": released, "drafts": drafts, "_text": fmt.Sprintf("Released %d claims, retained %d drafts\n", len(released), len(drafts))}, nil
 }
 func (a *App) free(tx *sql.Tx, s *State, c *Claim, entry gitstore.Entry, reason string) error {
+	return a.freeVersion(tx, s, c, readVersion{Entry: entry}, reason)
+}
+
+func (a *App) freeVersion(tx *sql.Tx, s *State, c *Claim, entry readVersion, reason string) error {
 	p := c.Path
 	if !c.Resource {
 		if reason == "expired" || reason == "stopped" {
 			if _, err := tx.Exec("DELETE FROM observations WHERE session=? AND path=?", c.Session, p); err != nil {
 				return err
 			}
-		} else if err := observe(tx, &Session{ID: c.Session}, p, entry, ""); err != nil {
+		} else if err := observeVersion(tx, &Session{ID: c.Session}, p, entry, ""); err != nil {
 			return err
 		}
-		if err := a.notifyReaders(tx, s, p, entry, c.Session); err != nil {
+		if err := a.notifyVersions(tx, s, p, entry, c.Session); err != nil {
 			return err
 		}
 	}
@@ -872,6 +971,10 @@ func (a *App) free(tx *sql.Tx, s *State, c *Claim, entry gitstore.Entry, reason 
 // A checkpoint updates its claimant's own observation. A restore replaces
 // live bytes for everyone and must notify the previous author as well.
 func (a *App) notifyReaders(tx *sql.Tx, s *State, path string, entry gitstore.Entry, except string) error {
+	return a.notifyVersions(tx, s, path, readVersion{Entry: entry}, except)
+}
+
+func (a *App) notifyVersions(tx *sql.Tx, s *State, path string, entry readVersion, except string) error {
 	current := encode(entry)
 	for _, se := range s.Sessions {
 		if se.ID == except {
@@ -895,7 +998,7 @@ func (a *App) notifyReaders(tx *sql.Tx, s *State, path string, entry gitstore.En
 		if read.Notified != nil && *read.Notified == entry {
 			continue
 		}
-		if read.Entry != entry {
+		if read.Entry != entry.Entry || entry.LFS != "" && read.LFS != "" && entry.LFS != read.LFS {
 			if err = a.event(tx, "stale-read", se.Task, path+" changed. Read it again before claiming.", se.Worker); err != nil {
 				return err
 			}

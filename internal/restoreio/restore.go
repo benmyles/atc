@@ -502,6 +502,17 @@ func (j *journal) inspectedSteps(r *gitstore.Repo, operation string, changes []C
 // Pending reports whether a live operation may have begun. A nonnil error
 // means state is unknown and the caller must preserve the operation intent.
 func Pending(r *gitstore.Repo, operation string) (bool, error) {
+	return pending(r, operation, false)
+}
+
+// Uncommitted reports whether writes may have begun for a pending SQLite
+// intent. A finished marker contradicts that intent, even if the other
+// journal records are intact.
+func Uncommitted(r *gitstore.Repo, operation string) (bool, error) {
+	return pending(r, operation, true)
+}
+
+func pending(r *gitstore.Repo, operation string, uncommitted bool) (bool, error) {
 	j, err := openJournal(r, operation, false)
 	if errors.Is(err, errNoJournal) {
 		return false, nil
@@ -536,6 +547,9 @@ func Pending(r *gitstore.Repo, operation string) (bool, error) {
 	if finished && err == nil {
 		if ok, err := j.marker("applied.json", m, false); err != nil || !ok {
 			return false, errors.New("missing or mismatched restore application record")
+		}
+		if uncommitted {
+			return false, errors.New("restore journal marked finished before the generation commit")
 		}
 	}
 	return !finished, err

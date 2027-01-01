@@ -62,7 +62,9 @@ func (j *job) installKey(s Step, previous []string) (string, bool, error) {
 		for _, path := range j.paths {
 			if within(path, input) {
 				e := j.files[path]
-				parts = append(parts, path, e.Mode, e.OID)
+				// The same Git blob can be literal pointer text in one
+				// revision and an expanded LFS input in another.
+				parts = append(parts, path, e.Mode, e.OID, j.lfs[path].OID)
 			}
 		}
 	}
@@ -252,7 +254,7 @@ func (j *job) removeOutputs(s Step) error {
 		if err != nil || real != parent {
 			return fmt.Errorf("unsafe output parent for %q", name)
 		}
-		if err := root.RemoveAll(name); err != nil {
+		if err := removeScratch(root, name); err != nil {
 			return err
 		}
 	}

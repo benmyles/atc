@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -236,6 +237,14 @@ func (r Recipe) runtimeID() (string, error) {
 	env, err := environment(r.Root, "<private>", names)
 	if err != nil {
 		return "", err
+	}
+	// Git can invoke this helper even when the recipe only calls git
+	// diff. Account for installation, removal and upgrades on an otherwise
+	// identical PATH. Keep the previous identity when it is unavailable.
+	if !slices.Contains(tools, "git-lfs") {
+		if helper, err := executable("git-lfs", env["PATH"], r.Root); err == nil && !slices.Contains(tools, helper) {
+			tools = append(tools, helper)
+		}
 	}
 	parts := []string{"atc-runner-v1", runtime.GOOS, runtime.GOARCH, environmentID(env)}
 	for _, tool := range tools {

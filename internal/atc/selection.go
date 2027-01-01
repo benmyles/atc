@@ -201,11 +201,29 @@ func (a *App) selectInputs(o options, s *State) ([]Input, []string, error) {
 	if len(inputs) == 0 {
 		return nil, untested, missing("no checkpointed inputs to verify")
 	}
-	for i := range inputs {
-		in := &inputs[i]
-		if err = a.repo.Verify(in.Commit); err != nil {
+	// Audit a multi-task selection together so a shared Git LFS payload
+	// is read once while holding the history lock. Final fingerprints
+	// include the selected commit in their own history audit below.
+	if !common.Final {
+		ids := make([]string, len(inputs))
+		for i := range inputs {
+			ids[i] = inputs[i].Commit
+		}
+		broken, err := a.repo.AuditPins(ids)
+		if err != nil {
 			return nil, nil, missing("pin unavailable: %v", err)
 		}
+		if len(broken) > 0 {
+			// Recover the specific missing-media diagnostic. A repair
+			// racing this lookup cannot turn the failed audit into a pass.
+			if err := a.repo.Verify(broken[0]); err != nil {
+				return nil, nil, missing("pin unavailable: %v", err)
+			}
+			return nil, nil, missing("pin unavailable during admission: %s", broken[0])
+		}
+	}
+	for i := range inputs {
+		in := &inputs[i]
 		if in.Tree, err = a.repo.Tree(in.Commit); err != nil {
 			return nil, nil, missing("input unavailable: %v", err)
 		}
@@ -272,10 +290,7 @@ func current(s *State, in Input) string {
 	return ""
 }
 func (a *App) finalFingerprint(s *State, in Input) (string, error) {
-	if err := a.repo.Verify(in.Commit); err != nil {
-		return "", missing("%v", err)
-	}
-	if err := a.verifyHistory(s); err != nil {
+	if err := a.verifyHistory(s, in.Commit); err != nil {
 		return "", err
 	}
 	if err := s.blocked(); err != nil {
@@ -370,16 +385,16 @@ func (a *App) compareLive(s *State, recipe runner.Recipe) error {
 		delete(wanted, "atc.toml")
 	}
 	paths := slices.Sorted(maps.Keys(wanted))
-	view, err := a.repo.LiveView(paths)
+	view, err := a.repo.ComparisonView(s.Integration, paths, expected)
 	if err != nil {
 		return err
 	}
 	for _, path := range paths {
-		e, err := view.LiveEntry(path)
+		f, err := view.Capture(path, true)
 		if err != nil {
 			return conflict("cannot validate live input %q: %v", path, err)
 		}
-		if e != expected[path] {
+		if f.Entry != expected[path] {
 			return conflict("live input %q differs from integration; resolve drafts or external changes", path)
 		}
 	}
@@ -503,12 +518,17 @@ func (a *App) checkpoint(label string) (Checkpoint, error) {
 }
 
 func (a *App) captureMatch(expected map[string]gitstore.Entry) error {
-	for path, want := range expected {
-		got, err := a.repo.LiveEntry(path)
+	paths := slices.Sorted(maps.Keys(expected))
+	view, err := a.repo.LiveView(paths)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		got, err := view.LiveEntry(path)
 		if err != nil {
 			return err
 		}
-		if got != want {
+		if got != expected[path] {
 			return conflict("source %q changed", path)
 		}
 	}

@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
+	"github.com/benmyles/atc/internal/gitstore"
 )
 
 const (
@@ -125,6 +126,10 @@ func (c Config) SourceCurrent() bool {
 	return err == nil && fi.Mode().IsRegular() && version(fi) == c.sourceVersion
 }
 
+// ErrPolicyPointer keeps project commands disabled until the actual
+// policy is available to inspect and approve.
+var ErrPolicyPointer = errors.New("atc.toml is a Git LFS pointer. Have the operator hydrate and review the policy before granting trust")
+
 func Load(root string) (Config, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -145,6 +150,9 @@ func Load(root string) (Config, error) {
 	cfg.sourceVersion = stamp
 	md, err := toml.Decode(string(data), &cfg)
 	if err != nil {
+		if gitstore.IsLiveLFSPointer(abs, "atc.toml", data) {
+			return Config{}, ErrPolicyPointer
+		}
 		return Config{}, fmt.Errorf("invalid atc.toml: %w", err)
 	}
 	if keys := md.Undecoded(); len(keys) != 0 {
@@ -293,6 +301,9 @@ func (c Config) steps(p Profile) ([]Step, error) {
 func (c Config) Recipe(name string) (Recipe, error) {
 	p, ok := c.Checks[name]
 	if !ok {
+		if name == "quick" && len(c.Quick.Command) != 0 {
+			return Recipe{}, errors.New("atc quick runs [quick] on live files. For a pinned check, choose a [checks.NAME] profile listed by atc doctor")
+		}
 		return Recipe{}, fmt.Errorf("unknown check %q in atc.toml", name)
 	}
 	steps, err := c.steps(p)

@@ -75,34 +75,73 @@ func (r *Repo) liveDiff(from string, paths []string, stat bool) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	live, err := r.LiveView(paths)
+	view, err := r.ComparisonView(from, paths, entries)
 	if err != nil {
 		return "", err
 	}
 	selection := make(map[string]Captured)
 	total := 0
-	for _, path := range paths {
-		f, err := live.capture(path, true, false)
+	capture := func(path string, converting bool) error {
+		f, err := view.live.capture(path, true, false)
+		// A selected conversion may keep the same Git blob and change
+		// its executable mode. If there is no delta at all, the path
+		// cannot be selected and a raw edit must still be visible.
+		if !converting || f.Entry == entries[path] {
+			f, err = view.compare(path, f, err)
+		}
 		if err != nil {
-			return "", err
+			return err
 		}
 		if f.Entry == entries[path] {
-			continue
+			return nil
 		}
 		if _, exists := selection[path]; exists {
-			return "", fmt.Errorf("duplicate diff path %q", path)
+			return fmt.Errorf("duplicate diff path %q", path)
 		}
 		total += len(f.Data)
 		if total > maxResponse {
-			return "", errors.New("drafts exceed 128 MiB, select fewer files")
+			return errors.New("drafts exceed 128 MiB, select fewer files")
 		}
 		selection[path] = f
+		return nil
 	}
-	if len(selection) == 0 {
+	// When a live rule would start tracking a saved ordinary file,
+	// resolve the selected rules first. Ignored or unselected rules
+	// must not conceal a raw change in a partial diff.
+	var pending []string
+	for _, path := range paths {
+		if len(view.ordinary) != 0 && filepath.Base(path) != ".gitattributes" {
+			pending = append(pending, path)
+			continue
+		}
+		if err := capture(path, false); err != nil {
+			return "", err
+		}
+	}
+	if len(selection) == 0 && len(pending) == 0 {
 		return "", nil
 	}
 	var patch string
 	err = r.withScratch(func(scratch *Repo) error {
+		var tracked map[string]bool
+		if len(pending) != 0 && len(selection) != 0 {
+			rules, err := scratch.writeTree(from, selection, true)
+			if err != nil {
+				return err
+			}
+			tracked, err = attributes(scratch.Store, rules, pending, false)
+			if err != nil {
+				return err
+			}
+		}
+		for _, path := range pending {
+			if err := capture(path, tracked[path]); err != nil {
+				return err
+			}
+		}
+		if len(selection) == 0 {
+			return nil
+		}
 		tree, err := scratch.writeTree(from, selection, true)
 		if err != nil {
 			return err
@@ -179,14 +218,14 @@ func (r *Repo) Validate(from, to string, selection map[string]Captured) error {
 		for path := range old {
 			if _, ok := next[path]; !ok {
 				if _, selected := selection[path]; !selected {
-					return fmt.Errorf("removing Git LFS tracking requires selecting %q", path)
+					return trackingSelectionError("removing", path)
 				}
 			}
 		}
 		for path := range next {
 			if _, ok := old[path]; !ok {
 				if _, selected := selection[path]; !selected {
-					return fmt.Errorf("adding Git LFS tracking requires selecting %q", path)
+					return trackingSelectionError("adding", path)
 				}
 			}
 		}
@@ -196,21 +235,49 @@ func (r *Repo) Validate(from, to string, selection map[string]Captured) error {
 	if err != nil {
 		return err
 	}
-	for path, f := range selection {
-		if f.OID == "" {
-			continue
+	empty, err := blobID(r.Format, nil)
+	if err != nil {
+		return err
+	}
+	unchecked := map[string]Entry{}
+	for _, path := range paths {
+		f := selection[path]
+		// Recovery revalidates a durable capture without its transient
+		// Data buffer. Bind the recorded payload to the exact Git blob
+		// even when the pin and the entry itself are both intact.
+		if f.Pointer && f.LFS == nil {
+			return fmt.Errorf("unexpected Git LFS pointer flag at %q", path)
 		}
-		if f.LFS != nil && !tracked[path] {
-			return fmt.Errorf("Git LFS tracking for %q differs from the proposed tree. Include the matching .gitattributes or stack on its task", path)
-		}
-		if tracked[path] && f.LFS == nil {
-			// Restacks supply entries without capture data.
-			if _, err := lfsPointers(r.Store, r.Format, map[string]Entry{path: f.Entry}, map[string]bool{path: true}); err != nil {
-				return err
+		if f.LFS != nil {
+			if !f.LFS.valid() || f.Mode != "100644" && f.Mode != "100755" {
+				return fmt.Errorf("invalid Git LFS object at %q", path)
+			}
+			oid, err := blobID(r.Format, f.LFS.pointer())
+			if err != nil || oid != f.OID {
+				return fmt.Errorf("Git LFS object differs from the reviewed pointer at %q", path)
 			}
 		}
+		if f.OID == "" || f.OID == empty {
+			continue
+		}
+		if tracked[path] && f.LFS == nil && f.Identity == "" {
+			// Restacks and exports supply entries without live captures.
+			unchecked[path] = f.Entry
+			continue
+		}
+		// A live capture records whether its nonempty bytes were reviewed
+		// as LFS. Ordinary text can itself be a valid pointer. Never let
+		// an unselected rule silently change what those bytes mean.
+		if tracked[path] != (f.LFS != nil) {
+			return fmt.Errorf("Git LFS tracking for %q differs from the proposed tree. Include the matching .gitattributes or stack on its task", path)
+		}
 	}
-	return nil
+	_, err = lfsPointers(r.Store, r.Format, unchecked, tracked)
+	return err
+}
+
+func trackingSelectionError(action, path string) error {
+	return fmt.Errorf("%s Git LFS tracking requires selecting a change at %q together with its rules. If the Git blob and mode stay unchanged, preserve the file and ask the operator for separate review of a new base", action, path)
 }
 
 func (r *Repo) validateDelta(from, to string, selection map[string]Captured) error {

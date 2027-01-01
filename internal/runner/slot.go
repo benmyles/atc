@@ -367,7 +367,7 @@ func Cleanup(state string) error {
 			if err != nil || id != expect {
 				return fmt.Errorf("runner cleanup refused %q", path)
 			}
-			if err := root.RemoveAll(filepath.Base(path)); err != nil {
+			if err := removeScratch(root, filepath.Base(path)); err != nil {
 				return err
 			}
 		}

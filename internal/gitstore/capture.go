@@ -23,6 +23,23 @@ type Entry struct {
 	OID  string `json:"oid"`
 }
 
+// ValidObservation checks a saved LiveEntry without consulting today's
+// checkout. A deletion has neither a mode nor a blob ID.
+func (e Entry) ValidObservation(path, format string) bool {
+	if validateName(path) != nil {
+		return false
+	}
+	switch e.Mode {
+	case "":
+		return e.OID == ""
+	case "100644", "100755", "120000":
+		r := Repo{Format: format}
+		return r.validateOID(e.OID) == nil && strings.Trim(e.OID, "0") != ""
+	default:
+		return false
+	}
+}
+
 // Captured binds the bytes written by Commit to their reviewed Git entry and
 // observed file identity. Never serialize file contents into state or logs.
 type Captured struct {
@@ -320,6 +337,20 @@ func (r *Repo) ReadCapture(path string) (Captured, error) {
 // named by the restore journal or the live attributes have changed.
 func (r *Repo) CaptureAs(path string, lfs bool) (Captured, error) {
 	return r.captureFile(path, false, false, lfs)
+}
+
+// IsLiveLFSPointer recognizes an already-read policy file in a
+// skip-smudge checkout. A pointer example in an ordinary file must still
+// go through the normal policy parser. Do not fetch or expand the file.
+func IsLiveLFSPointer(root, path string, data []byte) bool {
+	if len(data) >= pointerLimit {
+		return false
+	}
+	if _, err := parsePointer(data); err != nil {
+		return false
+	}
+	tracked, err := attributes(root, "", []string{path}, false)
+	return err == nil && tracked[path]
 }
 
 // LiveEntry compares raw worktree content to tree entries for status and

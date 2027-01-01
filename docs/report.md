@@ -1,4 +1,4 @@
-# ATC 0.2.4 engineering report
+# ATC 0.2.5 engineering report
 
 **2027-01-01 UTC · Linux release candidate, SQLite schema 3**
 
@@ -7,6 +7,15 @@ checkout. The study provides one successful matched comparison. It
 does **not** establish a general productivity improvement.
 
 ## What shipped
+
+Version 0.2.5 checks how attributes map each file between its ordinary
+bytes, Git pointer and expanded payload. It preserves move history across
+tracking changes, verifies interrupted restores and rechecks media before
+delivery. Queue recovery now checks the attempt log, dispatch record and
+request history together. The [acceptance cases](acceptance.md) include a
+mixed Git LFS exercise for both Git object formats. See the
+[performance notes](performance.md#git-lfs-pin-audit) for import and
+verification costs.
 
 Version 0.2.4 keeps [Git LFS payloads](operator.md#git-lfs) available to
 private checks and restores independently of the live cache. The

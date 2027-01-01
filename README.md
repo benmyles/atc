@@ -2,7 +2,7 @@
 
 A local coordinator for coding agents working in one checkout. Agents use `atc` to claim files, record checkpoints and run checks. ATC uses native Git for history and SQLite for coordination.
 
-**Linux release candidate 0.2.4** · The CLI implements a shared worker checkout,
+**Linux release candidate 0.2.5** · The CLI implements a shared worker checkout,
 private task histories, reviewed one-parent stacks and one supervised
 verification slot. Start with the [engineering report](docs/report.md)
 for results and limitations. The [six-hour bug hunt](docs/bug-hunt.md)
@@ -15,9 +15,11 @@ The [ten-run study](docs/study.csv) is closed. Both ripgrep ports passed
 The full study is inconclusive. Releases from 0.2.1 onward followed the
 last live run and have separate local validation.
 
-Version 0.2.4 supports [Git LFS](docs/operator.md#git-lfs) in private
-history, verification, restore and delivery. ATC hooks now allow
-[read-only Git commands](docs/clients.md#read-only-git-commands).
+Version 0.2.5 improves [Git LFS](docs/operator.md#git-lfs) handling across
+private history, verification, restore and delivery. It also fixes lease
+expiry, queue recovery and [read-only Git commands](docs/clients.md#read-only-git-commands)
+in client hooks. Review the [upgrade notes](docs/operator.md#set-up-a-project)
+before changing the executable used by an active team.
 
 ## Try it locally
 

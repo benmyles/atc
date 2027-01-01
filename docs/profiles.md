@@ -17,6 +17,11 @@ atc check all --workspace --wait
 atc check all --workspace --final
 ```
 
+`atc quick` runs the live `[quick]` command. `atc check quick` requires
+a separately configured `[checks.quick]` profile. If a skip-smudge checkout
+contains only an LFS pointer for `atc.toml`, expand the policy first and
+review the commands before approving it.
+
 Use `atc init --trust` after reviewing a new project. Changing the file changes
 its digest and requires approval again. ATC reads at most 1 MiB from a regular,
 non-symlink policy file. It rejects unknown settings. Keep secrets out of the
@@ -113,7 +118,11 @@ directory keep package installations separate from live development.
 Ordinary runs can retain native package-manager and compiler caches under
 `.cache`, `.cargo`, `.npm`, `go`, `.hex`, `.mix` and `.local/state/jato`
 inside that home. A final starts with a fresh private home, clears declared
-build caches and runs every requested installer again.
+build caches and runs every requested installer again. Some package
+managers leave read-only directories, including those under `go/pkg/mod`.
+On a permission failure, ATC can restore owner access to directories
+inside the discarded scratch tree and retry. This step skips links and
+leaves file permissions unchanged, including hard-linked files.
 
 The verification environment uses a filtered absolute PATH, UTC, a fixed
 locale and Git settings that disable inherited redirects, global configuration
@@ -153,7 +162,14 @@ checkout before preparation. Every source validation compares expanded
 bytes with the pinned pointer. Replacing a payload with its pointer
 invalidates the result. When Git LFS is installed, the runner sets up
 its clean command with separate temporary storage so Git diffs inside
-a check can recognize expanded files. Internal tracked symlinks must
+a check can recognize expanded files. The temporary cache holds one copy
+per distinct payload in the selected revision, including on warm runs.
+This lets a check run `git lfs fsck` without relying on the developer's
+cache. Changing or removing the helper can make a receipt outdated.
+A tracking change can require fresh preparation even when the pointer
+and an ordinary file happen to share a Git blob ID.
+
+Internal tracked symlinks must
 resolve to tracked content. Watched paths must be free of symlinks.
 Submodules, other content-transforming Git attributes and hard-linked installation
 files are unsupported.

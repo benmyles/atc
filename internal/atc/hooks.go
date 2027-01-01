@@ -133,14 +133,19 @@ func (a *App) handleHook(ev clients.Event) ([]string, error) {
 		}
 		return nil, nil
 	}
-	s, err := a.load()
+	// load normally checks the session itself. Check it separately here
+	// so callbacks from a stopped or replaced client can quietly expire.
+	// Keep the binding on a for all subsequent reads and transactions.
+	unbound := *a
+	unbound.session = ""
+	s, err := unbound.load()
 	if err != nil {
 		return nil, err
 	}
 	se, err := a.sessionFor(s)
 	if err != nil {
 		if ev.Kind == "write" {
-			return nil, err
+			return nil, conflict("worker session ended or was replaced. Bind a fresh client")
 		}
 		return nil, nil
 	}
@@ -167,20 +172,36 @@ func (a *App) handleHook(ev clients.Event) ([]string, error) {
 			return nil, nil
 		}
 		for _, p := range paths {
+			// Skip stale calls before hashing what may now be a large
+			// or incomplete LFS file in a different lease.
+			c := s.Claims[p]
+			if c == nil || c.Session != se.ID || c.Expires <= now() {
+				continue
+			}
+			var gen int64
+			err := a.db.QueryRow("SELECT gen FROM hooks WHERE token=? AND call_id=? AND path=?", ev.Session, ev.Call, p).Scan(&gen)
+			if err == sql.ErrNoRows {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if gen != c.Generation {
+				continue
+			}
 			f, err := a.repo.Capture(p)
 			if err != nil {
 				return nil, err
 			}
-			err = a.change(func(tx *sql.Tx, s *State) error {
-				var gen int64
-				e := tx.QueryRow("SELECT gen FROM hooks WHERE token=? AND call_id=? AND path=?", ev.Session, ev.Call, p).Scan(&gen)
-				if e == sql.ErrNoRows || gen < 0 {
-					return nil
-				}
+			var prior []*Claim
+			err = a.changeChecked(func(tx *sql.Tx, s *State) error {
+				// Consume the same generation once even if another
+				// callback finished while we were reading the file.
+				res, e := tx.Exec("UPDATE hooks SET gen=-1 WHERE token=? AND call_id=? AND path=? AND gen=?", ev.Session, ev.Call, p, gen)
 				if e != nil {
 					return e
 				}
-				if _, e = tx.Exec("UPDATE hooks SET gen=-1 WHERE token=? AND call_id=? AND path=?", ev.Session, ev.Call, p); e != nil {
+				if n, e := res.RowsAffected(); e != nil || n != 1 {
 					return e
 				}
 				c := s.Claims[p]
@@ -188,14 +209,24 @@ func (a *App) handleHook(ev clients.Event) ([]string, error) {
 				if c == nil || c.Session != se.ID || gen != c.Generation || c.Expires <= at {
 					return nil
 				}
+				// extendClaim changes both halves of a reviewed move.
+				// Keep their original deadlines through the final write.
+				if m := s.activeMove(c); m != nil {
+					from, to := *s.Claims[m.From], *s.Claims[m.To]
+					prior = []*Claim{&from, &to}
+				} else {
+					before := *c
+					prior = []*Claim{&before}
+				}
 				s.extendClaim(c, at, at+int64(s.Project.Lease)*1000)
 				s.rememberDraft(c, f.Entry, false)
 				s.Epoch++
 				if e = observe(tx, se, p, f.Entry, ""); e != nil {
 					return e
 				}
+				fault("hook-write-in-transaction")
 				return a.record(tx, "write", se.Task, p)
-			})
+			}, func() error { return checkLeases(prior) })
 			if err != nil {
 				return nil, err
 			}

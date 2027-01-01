@@ -435,8 +435,15 @@ func (a *App) planCheckpoint(s *State, o options, p *proposal) error {
 			return conflict("%v", e)
 		}
 		if f.Pointer {
-			if e = a.repo.CheckLFSPointer(path, *f.LFS); e != nil {
-				return conflict("%v", e)
+			// Bind an unchanged ordinary source before selecting move
+			// leases, even if the destination contains just a pointer.
+			if f.OID != c.Baseline.OID && f.LFS.FitsOrdinaryFile() {
+				f.Alternate, e = a.repo.PointerMoveOID(*f.LFS)
+			} else {
+				e = a.repo.CheckLFSPointer(path, *f.LFS)
+			}
+			if e != nil {
+				return conflict("cannot verify pointer at %q: %v", path, e)
 			}
 		}
 		if f.Entry == c.Baseline {
@@ -564,6 +571,11 @@ func (a *App) build(s *State, it *intent) error {
 	} else if err = a.repo.Validate(p.Integration, it.Integration, p.Proposed); err != nil {
 		return conflict("unexpected integration scope: %v", err)
 	}
+	if p.Action == "restore" && it.Integration != it.NewTip {
+		if err = a.checkRestoreProjection(it.Integration, p.Proposed); err != nil {
+			return err
+		}
+	}
 	started = time.Now()
 	if it.NewTip != "" {
 		if err = a.repo.Pin(it.NewTip); err != nil {
@@ -620,8 +632,28 @@ func (p *proposal) restoreChanges() []restoreio.Change {
 	return changes
 }
 
+// A Git blob can be literal text in one tree and an LFS pointer in another.
+// Verify the representation and payload metadata used on each side of a
+// restore, including when a prepared operation is read back from SQLite.
+func (a *App) checkRestoreProjection(rev string, files map[string]gitstore.Captured) error {
+	objects, err := a.repo.LFSObjects(rev)
+	if err != nil {
+		return err
+	}
+	for path, f := range files {
+		o, tracked := objects[path]
+		if tracked != (f.LFS != nil) || tracked && *f.LFS != o {
+			return conflict("Git LFS tracking or payload differs from the retained revision at %q. Review the asset and .gitattributes", path)
+		}
+	}
+	return nil
+}
+
 func (a *App) checkUnwrittenRestore(p *proposal) error {
 	if err := a.repo.CheckPaths(p.Paths); err != nil {
+		return conflict("restore preconditions changed: %v", err)
+	}
+	if err := a.repo.CheckRestoreTracking(p.Proposed, false); err != nil {
 		return conflict("restore preconditions changed: %v", err)
 	}
 	if err := a.repo.CheckIndex(p.Base, p.Paths); err != nil {
@@ -630,7 +662,7 @@ func (a *App) checkUnwrittenRestore(p *proposal) error {
 	for _, path := range p.Paths {
 		live, err := a.repo.Capture(path)
 		before := p.Before[path]
-		if err != nil || live.Identity != before.Identity || live.Entry != before.Entry {
+		if err != nil || live.Identity != before.Identity || versionOf(live) != versionOf(before) {
 			return conflict("restore input %q changed after review", path)
 		}
 	}
@@ -681,7 +713,7 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 		return nil, conflict("pending operation changed")
 	}
 	if recovery && p.Action == "restore" {
-		writing, err = restoreio.Pending(a.repo, digest(it.ID))
+		writing, err = restoreio.Uncommitted(a.repo, digest(it.ID))
 		if err != nil {
 			return nil, err
 		}
@@ -713,10 +745,12 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 			if err = a.checkUnwrittenRestore(p); err != nil {
 				return reject(err)
 			}
+		} else if err = a.repo.CheckRestoreTracking(p.Proposed, false); err != nil {
+			return reject(conflict("restore preconditions changed: %v", err))
 		}
 		writing = true
 		if err = restoreio.Apply(a.repo, digest(it.ID), p.restoreChanges()); err != nil {
-			if pending, e := restoreio.Pending(a.repo, digest(it.ID)); e == nil && !pending {
+			if pending, e := restoreio.Uncommitted(a.repo, digest(it.ID)); e == nil && !pending {
 				return nil, a.discardPreparation(it.ID, conflict("restore refused before any write: %v", err))
 			}
 			return nil, conflict("restore paused: %v; inspect atc recover", err)
@@ -728,10 +762,15 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 		return reject(err)
 	}
 	var moveVersion string
+	var attributeVersions map[string]string
 	var restore *restoreio.Inspection
 	var releasedClaims []*Claim
 	if p.Action == "checkpoint" || p.Action == "restore" {
 		reviewed := p.reviewedPaths()
+		attributeVersions, err = a.repo.AttributeVersions(reviewed)
+		if err != nil {
+			return reject(conflict("cannot inspect Git attributes. %v", err))
+		}
 		if p.Action == "checkpoint" {
 			if err = a.repo.CheckPaths(reviewed); err != nil {
 				return reject(conflict("%v", err))
@@ -751,6 +790,9 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 			return reject(conflict("%v", err))
 		}
 		if p.Action == "restore" {
+			if err = a.repo.CheckRestoreTracking(p.Proposed, true); err != nil {
+				return reject(conflict("restore paused. %v", err))
+			}
 			restore, err = restoreio.InspectForCommit(a.repo, digest(it.ID), p.restoreChanges())
 			if err != nil {
 				return nil, conflict("restore paused. Inspect both versions with atc recover --preview. %v", err)
@@ -765,7 +807,7 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 					return reject(conflict("%v", e))
 				}
 				wanted := p.reviewedEntry(path)
-				if f.Entry != wanted.Entry || f.Identity != wanted.Identity {
+				if versionOf(f) != versionOf(wanted) || f.Identity != wanted.Identity {
 					return reject(conflict("stale preview at %q; inspect current draft", path))
 				}
 			}
@@ -808,14 +850,14 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 			for path := range p.Leases {
 				c := s.Claims[path]
 				releasedClaims = append(releasedClaims, c)
-				if err := a.free(tx, s, c, p.reviewedEntry(path).Entry, "checkpointed"); err != nil {
+				if err := a.freeVersion(tx, s, c, versionOf(p.reviewedEntry(path)), "checkpointed"); err != nil {
 					return err
 				}
 				s.retireClaimOrigins(c)
 			}
 			if p.Action == "restore" {
 				for _, path := range p.Paths {
-					if err := a.notifyReaders(tx, s, path, p.Proposed[path].Entry, ""); err != nil {
+					if err := a.notifyVersions(tx, s, path, versionOf(p.Proposed[path]), ""); err != nil {
 						return err
 					}
 				}
@@ -855,6 +897,12 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 		fault("history-in-transaction")
 		return endOperation(tx, s, it.ID, "done", m)
 	}, func() error {
+		if attributeVersions != nil {
+			current, e := a.repo.AttributeVersions(p.reviewedPaths())
+			if e != nil || !maps.Equal(attributeVersions, current) {
+				return conflict("Git attributes changed or became inaccessible during %s. Inspect the current rules before continuing", p.Action)
+			}
+		}
 		if restore != nil {
 			if e := restore.Recheck(); e != nil {
 				return conflict("restore paused. Inspect both versions with atc recover --preview. %v", e)
@@ -974,6 +1022,12 @@ func (a *App) planRestore(s *State, o options, p *proposal) error {
 			return bad("restore exceeds 256 MiB")
 		}
 		p.Proposed[path] = f
+	}
+	if err = a.checkRestoreProjection(p.Integration, p.Before); err != nil {
+		return err
+	}
+	if err = a.repo.CheckRestoreTracking(p.Proposed, false); err != nil {
+		return conflict("restore preconditions changed: %v", err)
 	}
 	return p.validate(s)
 }

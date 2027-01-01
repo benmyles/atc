@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 )
 
 type client struct {
@@ -55,8 +56,9 @@ func hooksFor(host, exe string) (json.RawMessage, error) {
 	if !ok {
 		return nil, ErrClient
 	}
-	if !filepath.IsAbs(exe) || strings.ContainsAny(exe, "\r\n") {
-		return nil, errors.New("unsupported ATC executable path")
+	// JSON replaces invalid UTF-8, which would change the executable.
+	if !filepath.IsAbs(exe) || !utf8.ValidString(exe) || strings.ContainsAny(exe, "\x00\r\n") {
+		return nil, fmt.Errorf("%w. Use an absolute UTF-8 path to the ATC executable without line breaks", ErrConflict)
 	}
 	command := "'" + strings.ReplaceAll(exe, "'", "'\\''") + "' hook " + host
 	handler := map[string]any{"type": "command", "command": command, "timeout": 15}

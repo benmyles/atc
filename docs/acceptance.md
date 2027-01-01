@@ -7,9 +7,35 @@ to executable evidence. The [operator guide](operator.md) describes the
 supported interface. The [performance report](performance.md) separates
 toolchain measurements from the [live application study](study.md).
 
-The current candidate is 0.2.4, schema 3. It includes post-study changes.
+The current candidate is 0.2.5, schema 3. It includes post-study changes.
 The two live builds that completed ports were 0.1.1 and 0.2.0. The
 [per-run data](study.csv) retains failures, partial usage and elapsed time.
+
+## Cross-feature regressions · 0.2.5
+
+Run the following with Python 3.12 or newer, Git LFS and a local build.
+Each run uses a temporary repository, its own ATC state and file-only
+Git transport.
+
+```sh
+make build
+python3 -I experiments/lfs.py bin/atc --object-format sha1 --steps 55 --seed 90021
+python3 -I experiments/lfs.py bin/atc --object-format sha256 --steps 55 --seed 90022
+```
+
+The model starts with a mixture of pointers, expanded files, executable
+files and a nested filter override. It removes the disposable live media
+cache, then checks Git blob IDs, private payloads, live bytes, file modes,
+the original branch tip and the exact index after each checkpoint or
+restore. The verification command independently compares expanded bytes
+with the selected tree and runs Git diff and Git LFS fsck.
+
+Run `go vet ./...`, `go test -race -count=1 ./...` and `make offline`.
+The Go fixtures include interrupted imports and restores, partial SQLite
+backups, cross-filter moves, lease expiry during writes, changed tools,
+cancellation and delivery through local remotes. Client tests use
+synthetic tool events. They cannot establish that an interactive client
+has enabled its hooks.
 
 ## Git LFS and shell hooks · 0.2.4
 

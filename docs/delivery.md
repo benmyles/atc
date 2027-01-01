@@ -103,6 +103,18 @@ uses Git LFS to upload the approved object IDs to the named remote before
 pushing the ref. Review the project's LFS endpoint, including any
 `.lfsconfig`, and any lock policy. The normal Git pre-push hook still runs.
 
+Look for `pre_push_may_upload_history` on a publication plan. An executable
+pre-push hook and a base with parents can cause Git LFS to transfer objects
+from older public history, especially on a new remote branch. Those earlier
+commits are outside the explicit `lfs_objects` list. Review the hook, the
+destination and any historical media before approval. A changed local
+`.lfsconfig` can require a fresh preview even if that list is empty.
+
+Export checks the effective filters, storage and linked checkout settings
+before writing files. If a hook removes an approved object from ordinary
+storage, inspect the failed export and restore the missing media before
+recovery. Keep any partial checkout intact.
+
 An upload and a Git ref update are separate operations. A failed upload
 stops the ref update. A rejected push can leave media on the server.
 Inspect the remote and the journal with `atc recover --preview` before

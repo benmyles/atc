@@ -256,7 +256,7 @@ func (j *job) resetHome() error {
 					continue
 				}
 			}
-			if err := root.RemoveAll(name); err != nil {
+			if err := removeScratch(root, name); err != nil {
 				return err
 			}
 		}

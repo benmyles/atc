@@ -2251,3 +2251,30 @@ No real project hooks, trust grants or private histories were changed.
 The review patch in `bin/atc-0.2.2-to-0.2.3.patch` starts from the saved
 working tree before the installation changes. No live files were staged
 or published.
+
+## LFS and workflow regression pass · 2027-01-01 UTC
+
+Started from 0.2.4 at e770c1f with eight workers in the same checkout.
+Used installed ATC for claims, checkpoints, dependency updates and pinned
+workspace checks. Exercised development binaries in synthetic repositories.
+The first full race run found an overly broad recovery refusal after a
+queue change. A new checkpoint fixed the case and the full rerun passed.
+Tested each saved contribution separately for compilation, vet and its
+new regressions to catch missing dependencies in the combined tree.
+
+The new [mixed LFS exercise](experiments/lfs.py) passed 55 steps each in
+SHA-1 and SHA-256 repositories on the development build. It checks a
+separate model of the private tree and ordinary checkout after cache
+pruning. The existing workflows and verification model passed 1,393
+steps on the baseline and another 1,393 on a later integration. Five Go
+fuzz targets completed 70 seconds each in an isolated source snapshot.
+No paid benchmark or external LFS service was used. See the
+[acceptance cases](docs/acceptance.md) and
+[performance notes](docs/performance.md#changes-in-025).
+
+A fresh final after ordinary Go checks exposed a runner setup failure
+when removing read-only module directories. Reproduced it with a local
+file-based Go module proxy and with managed outputs and scratch files.
+The fix retries removal after restoring owner access on disposable
+directories. Cold, warm and final checks plus cleanup passed in the
+local proxy fixture under both 022 and 077 umasks.

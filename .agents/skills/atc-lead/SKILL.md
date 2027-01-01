@@ -14,7 +14,10 @@ The shell hooks permit common read-only Git commands. Those show ordinary
 Git state. Review private history and exclusions with ATC. For Git LFS,
 check `git_lfs` in `atc doctor --json`. Keep the private media directory
 in backups. Review the object IDs and sizes in `lfs_objects` for export
-and publication. Upload can succeed even if the ref update fails. Inspect
+and publication. If `pre_push_may_upload_history` is true, review the hook
+and any earlier public history it could upload. Check `policy_issue` before
+trusting a pointer-only project. A changed Git LFS executable can make
+prior checks outdated. Upload can succeed even if the ref update fails. Inspect
 `atc recover --preview` before considering a new attempt.
 
 Assign stable tasks by reviewable outcome. For tightly coupled work,

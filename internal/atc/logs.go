@@ -17,6 +17,34 @@ func (a *App) jobLog(job int64, attempt int) string {
 	return filepath.Join(a.dir, "logs", fmt.Sprintf("%d-%d.log", job, attempt))
 }
 
+// Reserving a name precedes dispatch. The runner creates the file only
+// after the dispatch marker is durable. A restored queue that lost that
+// marker must not silently reissue a command with a surviving log.
+func (a *App) checkAttemptLog(job int64, attempt int, path, status string, dispatched bool) error {
+	fresh := status == "queued" && attempt == 0 && path == ""
+	if !fresh && (attempt <= 0 || path != a.jobLog(job, attempt)) {
+		return inconsistent(fmt.Sprintf("job %d has a mismatched log path", job))
+	}
+	if !dispatched {
+		return a.unusedJobLogs(job)
+	}
+	return nil
+}
+
+func (a *App) unusedJobLogs(job int64) error {
+	// A restore can roll back the attempt count too.
+	for attempt := 1; attempt <= maxJobAttempts; attempt++ {
+		_, err := os.Lstat(a.jobLog(job, attempt))
+		if err == nil {
+			return inconsistent(fmt.Sprintf("job %d attempt %d has a log without a dispatch record", job, attempt))
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // Plain output streams the requested range. JSON materializes one page,
 // which can stop in the middle of a UTF-8 sequence. Preserve the exact
 // bytes in that case too.
@@ -44,7 +72,7 @@ func (a *App) logs(id int64, o options) (M, error) {
 	var status string
 	var job int64
 	var attempt int
-	var truncated, withdrawn bool
+	var truncated, withdrawn, executing bool
 	// A valid job path alone cannot establish which request it belongs
 	// to. Read the receipt and attempt from the same read-only snapshot.
 	err = a.tx(func(tx *sql.Tx) error {
@@ -54,7 +82,8 @@ func (a *App) logs(id int64, o options) (M, error) {
 		}
 		job, withdrawn = r.Job, r.Status == "canceled"
 		return tx.QueryRow(`SELECT attempts,log,status,json_extract(result,'$.result.log'),
-			coalesce(json_extract(result,'$.result.truncated'),0) FROM jobs WHERE id=?`, job).Scan(&attempt, &path, &status, &recorded, &truncated)
+			coalesce(json_extract(result,'$.result.truncated'),0),coalesce(json_extract(result,'$.phase')='executing',0)
+			FROM jobs WHERE id=?`, job).Scan(&attempt, &path, &status, &recorded, &truncated, &executing)
 	})
 	if err == sql.ErrNoRows {
 		return nil, bad("unknown request %d", id)
@@ -65,13 +94,14 @@ func (a *App) logs(id int64, o options) (M, error) {
 	canceledLog := func() error {
 		return missing("request %d was canceled. No log is available for job %d. Inspect atc receipt %d", id, job, id)
 	}
-	if withdrawn && (status == "queued" || !path.Valid || status == "finished" && recorded.String == "") {
+	noLog := !path.Valid || !executing && recorded.String == ""
+	if withdrawn && (status == "queued" || noLog) {
 		return nil, canceledLog()
 	}
 	if status == "queued" {
 		return nil, missing("request %d is queued. Use atc wait %d to follow the check", id, id)
 	}
-	if !path.Valid || status == "finished" && recorded.String == "" {
+	if noLog {
 		return nil, missing("no log recorded for request %d. Inspect atc receipt %d", id, id)
 	}
 	if attempt <= 0 || path.String != a.jobLog(job, attempt) || recorded.Valid && recorded.String != path.String {

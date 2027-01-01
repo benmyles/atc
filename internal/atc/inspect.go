@@ -24,6 +24,7 @@ func display(s string) string {
 
 type LiveChange struct {
 	alternate string
+	pointer   *gitstore.LFSObject
 	Path      string         `json:"path"`
 	State     string         `json:"state"`
 	Task      int            `json:"task,omitempty"`
@@ -75,7 +76,7 @@ func (a *App) liveChanges(s *State) ([]LiveChange, error) {
 	if err != nil {
 		return nil, err
 	}
-	view, err := a.repo.LiveView(list)
+	view, err := a.repo.ComparisonView(s.Integration, list, expected)
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +89,9 @@ func (a *App) liveChanges(s *State) ([]LiveChange, error) {
 			continue
 		}
 		item := LiveChange{alternate: f.Alternate, Path: path, Expected: expected[path], Current: e, State: "external", Review: true}
+		if f.Pointer {
+			item.pointer = f.LFS
+		}
 		if _, ok := s.Project.Preexisting[path]; ok {
 			item.State = "pre-existing"
 		}
@@ -95,7 +99,7 @@ func (a *App) liveChanges(s *State) ([]LiveChange, error) {
 			item.State = "draft"
 			item.Worker = d.Worker
 			item.Task = d.Task
-			item.Review = d.needsReview(s.Sessions[a.worker], e)
+			item.Review = d.needsLiveReview(s.Sessions[a.worker], f)
 		} else if c != nil {
 			item.State = "editing"
 			item.Worker = c.Worker
@@ -672,7 +676,7 @@ func (a *App) status(o options) (M, error) {
 					v.Next = fmt.Sprintf("atc --as %s start %d", a.worker, id)
 				}
 			case v.Parent != 0 && !views[v.Parent].Ready:
-				v.Next = fmt.Sprintf("review parent task %d first", v.Parent)
+				v.Next = fmt.Sprintf("Parent revision matches. Review task %d first with atc --as %s explain %d. Assigned workers can still claim files, edit and checkpoint.", v.Parent, a.worker, v.Parent)
 			default:
 				v.Next = checkAdvice(v, a.worker, cfg, configErr, s.Project.Trusted, pending)
 			}

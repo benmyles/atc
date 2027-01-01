@@ -12,6 +12,9 @@ type draftMove struct {
 	From   string      `json:"from"`
 	To     string      `json:"to"`
 	Origin draftOrigin `json:"origin"`
+	// A worker can read one draft before and after changing a rule.
+	// Both IDs must belong to that exact same lease.
+	AlternateOrigin string `json:"alternate_origin,omitempty"`
 	// A later holder may edit a reviewed move before another handoff.
 	// An omitted target represents the original byte-for-byte move.
 	TargetOID string `json:"target_oid,omitempty"`
@@ -19,6 +22,53 @@ type draftMove struct {
 
 func (m *draftMove) target() string {
 	return first(m.TargetOID, m.Origin.OID)
+}
+
+func (m *draftMove) origins() []draftOrigin {
+	if m.AlternateOrigin == "" {
+		return []draftOrigin{m.Origin}
+	}
+	other := m.Origin
+	other.OID = m.AlternateOrigin
+	return []draftOrigin{m.Origin, other}
+}
+
+func (s *State) hasMoveOrigins(m *draftMove) bool {
+	for _, origin := range m.origins() {
+		if !slices.Contains(s.DraftOrigins[m.From], origin) {
+			return false
+		}
+	}
+	return true
+}
+
+// A payload can move between ordinary and LFS paths without the two
+// Git entries sharing a blob ID. Match on either representation but
+// keep the actual destination entry for later review.
+func moveOIDs(f gitstore.Captured) []string {
+	if f.Alternate != "" && f.Alternate != f.OID {
+		return []string{f.OID, f.Alternate}
+	}
+	return []string{f.OID}
+}
+
+// A changed pointer can match an observed source in another worker's
+// session, even after that source was released. Keep the verified ID for
+// reconciliation. Missing media must not prevent release for review.
+func (a *App) resolveMovePointers(s *State, scope []*Claim, live map[string]gitstore.Captured) {
+	if len(s.DraftOrigins) == 0 {
+		return
+	}
+	for _, c := range scope {
+		f := live[c.Path]
+		if !f.Pointer || f.OID == c.Baseline.OID || !f.LFS.FitsOrdinaryFile() {
+			continue
+		}
+		if oid, err := a.repo.PointerMoveOID(*f.LFS); err == nil {
+			f.Alternate = oid
+			live[c.Path] = f
+		}
+	}
 }
 
 // Never carry a link across a partial release, replacement lease or task
@@ -31,7 +81,7 @@ func (s *State) activeMove(c *Claim) *draftMove {
 	from, to := s.Claims[m.From], s.Claims[m.To]
 	if c != from && c != to || !m.Origin.ownedBy(from) || !m.Origin.ownedBy(to) ||
 		from.Move == nil || to.Move == nil || *from.Move != *m || *to.Move != *m ||
-		!slices.Contains(s.DraftOrigins[m.From], m.Origin) {
+		!s.hasMoveOrigins(m) {
 		return nil
 	}
 	return m
@@ -111,7 +161,7 @@ func (s *State) checkMoveRelease(selected []*Claim, moves map[string]*draftMove)
 // the same task and released together. Ordinary tracked moves already have
 // their deletion and addition. Also return potential sources which
 // would disappear from the drafts without a matching destination.
-func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Entry) (map[string]*draftMove, map[string][]draftOrigin) {
+func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Captured) (map[string]*draftMove, map[string][]draftOrigin) {
 	if len(claims) < 2 || len(s.DraftOrigins) == 0 {
 		return nil, nil
 	}
@@ -128,17 +178,23 @@ func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Entry) (
 			continue
 		}
 		if entry.OID != "" && entry.OID != c.Baseline.OID {
-			k := key{c.Task, c.Session, entry.OID}
-			destinations[k] = append(destinations[k], c.Path)
+			for _, oid := range moveOIDs(entry) {
+				k := key{c.Task, c.Session, oid}
+				destinations[k] = append(destinations[k], c.Path)
+			}
 		}
+		active := s.activeMove(c)
 		for _, origin := range s.DraftOrigins[c.Path] {
-			if origin.ownedBy(c) && entry.OID != origin.OID {
+			if active != nil && active.From == c.Path && active.AlternateOrigin == origin.OID {
+				continue
+			}
+			if origin.ownedBy(c) && !slices.Contains(moveOIDs(entry), origin.OID) {
 				candidate := draftMove{From: c.Path, Origin: origin}
-				if m := s.activeMove(c); m != nil && m.From == c.Path && m.Origin == origin {
+				if active != nil && active.From == c.Path && active.Origin == origin {
 					// Only the previously reviewed destination can establish
 					// continuity after its contents have changed.
-					candidate.To = m.To
-					candidate.TargetOID = live[m.To].OID
+					candidate = *active
+					candidate.TargetOID = live[active.To].OID
 				}
 				k := key{c.Task, c.Session, candidate.target()}
 				sources[k] = append(sources[k], candidate)
@@ -146,7 +202,7 @@ func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Entry) (
 		}
 	}
 	refs := map[string]int{}
-	var pairs []*draftMove
+	pairs := map[[2]string]*draftMove{}
 	moves := map[string]*draftMove{}
 	sourcesAtBaseline := map[string][]draftOrigin{}
 	for k, from := range sources {
@@ -159,7 +215,7 @@ func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Entry) (
 		// destination participated in this release.
 		for i := range from {
 			m := &from[i]
-			if m.To == "" && live[m.From] == s.Claims[m.From].Baseline {
+			if m.To == "" && live[m.From].Entry == s.Claims[m.From].Baseline {
 				sourcesAtBaseline[m.From] = append(sourcesAtBaseline[m.From], m.Origin)
 			}
 			if m.To != "" && slices.Contains(to, m.To) {
@@ -169,12 +225,33 @@ func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Entry) (
 		if len(from) == 1 && len(to) == 1 && from[0].To == "" {
 			move := from[0]
 			move.To = to[0]
-			pairs = append(pairs, &move)
+			if oid := live[move.To].OID; oid != move.Origin.OID {
+				move.TargetOID = oid
+			}
+			// Two observed representations can name the exact same
+			// source and destination. Count paths once, but carry both
+			// origins into review. Prefer the target's actual Git ID.
+			pair := [2]string{move.From, move.To}
+			if other := pairs[pair]; other != nil {
+				if move.TargetOID == "" {
+					move.AlternateOrigin = other.Origin.OID
+					pairs[pair] = &move
+				} else {
+					other.AlternateOrigin = move.Origin.OID
+				}
+				continue
+			}
+			pairs[pair] = &move
 			refs[move.From]++
 			refs[move.To]++
 		}
 	}
 	for _, m := range pairs {
+		// One fingerprint can have a unique destination while another
+		// fingerprint of this source still matches several candidates.
+		if len(sourcesAtBaseline[m.From]) > len(m.origins()) {
+			continue
+		}
 		if refs[m.From] == 1 && refs[m.To] == 1 && moves[m.From] == nil && moves[m.To] == nil {
 			moves[m.From], moves[m.To] = m, m
 		}
@@ -182,7 +259,7 @@ func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Entry) (
 	return moves, sourcesAtBaseline
 }
 
-func (s *State) checkMoveClaim(d *Draft, captured map[string]gitstore.Entry) error {
+func (s *State) checkMoveClaim(d *Draft, captured map[string]gitstore.Captured) error {
 	m := d.Move
 	if m == nil {
 		return nil
@@ -190,7 +267,7 @@ func (s *State) checkMoveClaim(d *Draft, captured map[string]gitstore.Entry) err
 	from, to := s.Drafts[m.From], s.Drafts[m.To]
 	if from == nil || to == nil || from.Move == nil || to.Move == nil || *from.Move != *m || *to.Move != *m ||
 		from.Task != d.Task || to.Task != d.Task || m.Origin.Task != d.Task || to.Observed.OID != m.target() ||
-		!slices.Contains(s.DraftOrigins[m.From], m.Origin) {
+		!s.hasMoveOrigins(m) {
 		return conflict("draft move changed. Inspect both paths with atc diff --task %d --live", d.Task)
 	}
 	_, hasFrom := captured[m.From]
@@ -204,7 +281,7 @@ func (s *State) checkMoveClaim(d *Draft, captured map[string]gitstore.Entry) err
 // Both draft records and both fresh reads were checked before installing
 // any claims. Preserve that pair even if the destination was edited
 // between release and the new review. Never credit a previous read.
-func (s *State) reclaimMove(c *Claim, d *Draft, live map[string]gitstore.Entry) {
+func (s *State) reclaimMove(c *Claim, d *Draft, live map[string]gitstore.Captured) {
 	m := d.Move
 	if m == nil || live[m.To].OID == "" {
 		return
@@ -218,7 +295,9 @@ func (s *State) reclaimMove(c *Claim, d *Draft, live map[string]gitstore.Entry) 
 	if c.Path != m.From {
 		return
 	}
-	s.transferOrigin(c, m.Origin)
+	for _, origin := range m.origins() {
+		s.transferOrigin(c, origin)
+	}
 }
 
 func (s *State) transferOrigin(c *Claim, from draftOrigin) {
@@ -244,7 +323,7 @@ type copyObservation struct {
 	OID     string `json:"oid"`
 }
 
-func (s *State) observeReleasedCopies(selected, scope []*Claim, live map[string]gitstore.Entry, moves map[string]*draftMove) {
+func (s *State) observeReleasedCopies(selected, scope []*Claim, live map[string]gitstore.Captured, moves map[string]*draftMove) {
 	if len(moves) == 0 {
 		return
 	}
@@ -252,8 +331,10 @@ func (s *State) observeReleasedCopies(selected, scope []*Claim, live map[string]
 	targets := map[string]*Claim{}
 	for _, c := range selected {
 		held[c.Path] = true
-		if m := moves[c.Path]; m != nil && m.To == c.Path && m.target() == m.Origin.OID {
-			targets[m.target()] = s.Claims[c.Path]
+		if m := moves[c.Path]; m != nil && m.To == c.Path && slices.Contains(moveOIDs(live[c.Path]), m.Origin.OID) {
+			for _, oid := range moveOIDs(live[c.Path]) {
+				targets[oid] = s.Claims[c.Path]
+			}
 		}
 	}
 	seen := map[string]*copyObservation{}
@@ -264,10 +345,10 @@ func (s *State) observeReleasedCopies(selected, scope []*Claim, live map[string]
 		if held[prior.Path] || t == nil || c == nil || c.Generation != prior.Generation || c.Session != t.Session || c.Baseline.OID == oid || c.Expires <= now() {
 			continue
 		}
-		if seen[oid] == nil {
-			seen[oid] = &copyObservation{s.serial(), oid}
+		if seen[t.Path] == nil {
+			seen[t.Path] = &copyObservation{s.serial(), live[t.Path].OID}
 		}
-		c.Copy, t.Copy = seen[oid], seen[oid]
+		c.Copy, t.Copy = seen[t.Path], seen[t.Path]
 	}
 }
 
@@ -305,12 +386,12 @@ func (s *State) expiryScope(expired []*Claim) []*Claim {
 // Preserve ambiguity on interruption. For a pair with staggered leases
 // leave the live side claimed until its owner releases it. Assign a group
 // only where a source or matching destination actually stopped.
-func (s *State) groupInterruptedMoves(scope []*Claim, live map[string]gitstore.Entry, moves map[string]*draftMove, sources map[string][]draftOrigin, ending map[string]bool) {
+func (s *State) groupInterruptedMoves(scope []*Claim, live map[string]gitstore.Captured, moves map[string]*draftMove, sources map[string][]draftOrigin, ending map[string]bool) {
 	for path, m := range moves {
 		if path != m.From || ending[m.From] == ending[m.To] {
 			continue
 		}
-		sources[m.From] = []draftOrigin{m.Origin}
+		sources[m.From] = m.origins()
 		delete(moves, m.From)
 		delete(moves, m.To)
 	}
@@ -325,8 +406,10 @@ func (s *State) groupInterruptedMoves(scope []*Claim, live map[string]gitstore.E
 		if c == nil || c.Generation != prior.Generation || c.Session != prior.Session || c.MoveGroup != 0 || moves[c.Path] != nil || e.OID == "" || e.OID == c.Baseline.OID {
 			continue
 		}
-		k := key{c.Session, e.OID}
-		targets[k] = append(targets[k], c)
+		for _, oid := range moveOIDs(e) {
+			k := key{c.Session, oid}
+			targets[k] = append(targets[k], c)
+		}
 	}
 	groups := map[string]int64{}
 	for path, origins := range sources {
@@ -354,7 +437,7 @@ func (s *State) groupInterruptedMoves(scope []*Claim, live map[string]gitstore.E
 // Called after per-file ownership and fresh reads have been checked.
 // Rebind only proven sources whose bytes still occur at a reviewed
 // destination. The worker can then explicitly select a pair as before.
-func (s *State) reviewMoveGroups(live map[string]gitstore.Entry) (map[string][]draftOrigin, error) {
+func (s *State) reviewMoveGroups(live map[string]gitstore.Captured) (map[string][]draftOrigin, error) {
 	groups := map[int64]bool{}
 	for path := range live {
 		if d := s.Drafts[path]; d != nil && d.MoveGroup != 0 {
@@ -383,7 +466,12 @@ func (s *State) reviewMoveGroups(live map[string]gitstore.Entry) (map[string][]d
 			return nil, conflict("interrupted move group %d needs every path, including %q. Inspect atc explain %d, read each file and use claim --review for the whole group", d.MoveGroup, path, d.Task)
 		}
 		if entry.OID == d.Observed.OID && entry.OID != d.Baseline.OID {
-			targets[key{d.MoveGroup, entry.OID}] = true
+			if entry.Pointer {
+				entry.Alternate = d.ObservedAlternate
+			}
+			for _, oid := range moveOIDs(entry) {
+				targets[key{d.MoveGroup, oid}] = true
+			}
 		}
 	}
 	resume := map[string][]draftOrigin{}

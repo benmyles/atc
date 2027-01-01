@@ -414,6 +414,26 @@ func (p fileRoot) apply(files map[string][]byte, remove bool) ([]string, error) 
 	return changed, nil
 }
 
+// Like the CLI, allow global options between "hook" and the client name.
+func hookHost(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			if i+1 < len(args) {
+				return canonical(args[i+1])
+			}
+		case arg == "--as", arg == "--session":
+			i++
+		case arg == "--json", strings.HasPrefix(arg, "--as="), strings.HasPrefix(arg, "--session="):
+			continue
+		default:
+			return canonical(arg)
+		}
+	}
+	return ""
+}
+
 // Inspect hook commands in decoded settings. A manual edit can leave
 // just one active group, with different quoting, spaces or a client
 // alias. Free-form descriptions outside the hooks must not stop removal.
@@ -438,8 +458,8 @@ func manualHandler(host, path string, data []byte) bool {
 				args := strings.FieldsFunc(command, func(r rune) bool {
 					return unicode.IsSpace(r) || strings.ContainsRune("'\";&|()", r)
 				})
-				for i := 1; i < len(args); i++ {
-					if args[i-1] == "hook" && canonical(args[i]) == host {
+				for i, arg := range args {
+					if arg == "hook" && hookHost(args[i+1:]) == host {
 						return true
 					}
 				}

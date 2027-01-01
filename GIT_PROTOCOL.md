@@ -50,13 +50,21 @@ private object, compare the exact size and SHA-256 to the reviewed
 pointer, sync and install without replacement. A cache hit also requires
 verification. Retain each required object before pinning its commit.
 Discovery, draft diffs and previews never populate the live LFS cache.
+Batch attribute queries within a single observation and refresh them at
+approval boundaries. Use the index's rules for staged status. Preserve
+the live and retained interpretations when a new filter could make
+different bytes compare equal. Match possible moves across the filter
+boundary using both blob IDs when available. Verify a pointer's media
+before using its expanded identity as evidence.
 
 A per-pin list under `objects.git/atc-lfs-index` caches only the derived
 set of payloads. Its checksum covers the version, commit and contents.
 A cache miss or damage causes a fresh tree inspection. A batch verifies
 each distinct payload once. Full integrity checks derive the set from Git
 again. Restore stages expanded bytes through the ordinary restore journal,
-using the reviewed rules on both sides of a file exchange.
+using the reviewed rules on both sides of a file exchange. A pointer
+and its payload can have identical lengths. Check the representation and
+the content of both installed and displaced files during recovery.
 
 ## Checkpoint admission
 

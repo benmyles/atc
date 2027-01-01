@@ -2,7 +2,9 @@ package atc
 
 import (
 	"maps"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/benmyles/atc/internal/gitstore"
 )
@@ -147,7 +149,8 @@ func (p *proposal) moveVersion(s *State) string {
 	}
 	drafts := map[string]*Draft{}
 	for path, d := range s.Drafts {
-		if incoming[d.Observed.OID] || incoming[d.Baseline.OID] || outgoing[d.Observed.OID] ||
+		if incoming[d.Observed.OID] || incoming[d.ObservedAlternate] || incoming[d.Baseline.OID] ||
+			outgoing[d.Observed.OID] || outgoing[d.ObservedAlternate] ||
 			(adds || deletes) && d.Task == p.Task {
 			drafts[path] = d
 		}
@@ -161,7 +164,7 @@ func (p *proposal) moveVersion(s *State) string {
 		if c.Session != p.Session {
 			continue
 		}
-		if e := c.ReviewedDraft; e != nil && outgoing[e.OID] {
+		if e := c.ReviewedDraft; e != nil && (outgoing[e.OID] || outgoing[c.ReviewedAlternate]) {
 			copies[path] = copyLease{draftOrigin{e.OID, c.Task, c.Session, c.Generation}, c.Copy}
 		} else if c.Copy != nil && outgoing[c.Copy.OID] {
 			copies[path] = copyLease{draftOrigin{c.Copy.OID, c.Task, c.Session, c.Generation}, c.Copy}
@@ -212,6 +215,11 @@ func (p *proposal) bindMoveSources(s *State, unchanged map[string]gitstore.Captu
 		}
 		if len(sources) == 0 {
 			if explicit {
+				for rule := range p.Proposed {
+					if dir, name := filepath.Split(rule); name == ".gitattributes" && strings.HasPrefix(path, dir) {
+						return conflict("%q has the same Git blob and mode. If changing Git LFS tracking, preserve the file and ask the operator for separate review of a new base", path)
+					}
+				}
 				return conflict("%q is unchanged. Select changed files and any claimed source of a moved draft", path)
 			}
 			continue
@@ -247,6 +255,20 @@ func (a *App) unselectedMoves(s *State, p *proposal) error {
 		}
 		before := p.Before[path].OID
 		if before != f.OID {
+			// Recovery deserializes no transient move fingerprints.
+			if f.Pointer && f.Alternate == "" {
+				if f.LFS == nil {
+					return conflict("missing Git LFS object at %q", path)
+				}
+				if f.LFS.FitsOrdinaryFile() {
+					oid, err := a.repo.PointerMoveOID(*f.LFS)
+					if err != nil {
+						return conflict("cannot verify pointer at %q: %v", path, err)
+					}
+					f.Alternate = oid
+					p.Proposed[path] = f
+				}
+			}
 			if before == "" {
 				adds = true
 			} else {
@@ -262,7 +284,7 @@ func (a *App) unselectedMoves(s *State, p *proposal) error {
 			}
 		}
 		for _, old := range s.DraftOrigins[path] {
-			if old.OID != f.OID {
+			if !slices.Contains(moveOIDs(f), old.OID) {
 				outgoing[old.OID] = true
 			}
 		}
@@ -282,8 +304,8 @@ func (a *App) unselectedMoves(s *State, p *proposal) error {
 					continue
 				}
 			} else {
-				current, e := a.repo.LiveEntry(path)
-				if e == nil && current.OID == origin.OID && current.Mode != "120000" {
+				current, e := a.repo.MoveCapture(path, true)
+				if e == nil && slices.Contains(moveOIDs(current), origin.OID) && current.Mode != "120000" {
 					continue
 				}
 			}
@@ -311,6 +333,13 @@ func (a *App) unselectedMoves(s *State, p *proposal) error {
 			draft != nil && incoming[draft.Observed.OID]) {
 			return conflict("ambiguous path change at %q. Inspect before checkpoint", d.Path)
 		}
+		if d.pointer != nil && d.pointer.FitsOrdinaryFile() && len(outgoing) != 0 && old.OID != d.Current.OID && !outgoing[d.Current.OID] {
+			oid, err := a.repo.PointerMoveOID(*d.pointer)
+			if err != nil {
+				return conflict("cannot rule out a move to %q: %v", d.Path, err)
+			}
+			d.alternate = oid
+		}
 		uncertain := d.Task == 0 || d.Task == p.Task
 		match := matchingMove(old, d.Current, incoming, outgoing) || old.OID != d.Current.OID && outgoing[d.alternate]
 		if match && !incoming[old.OID] && s.reviewedCopy(p, d) {
@@ -336,17 +365,17 @@ func (s *State) reviewedCopy(p *proposal, d LiveChange) bool {
 	if c == nil || c.Task != p.Task || c.Session != p.Session || c.ReviewedDraft == nil || *c.ReviewedDraft != d.Current || d.Error != "" {
 		return false
 	}
-	oid := d.Current.OID
+	match := func(oid string) bool { return oid != "" && (oid == d.Current.OID || oid == d.alternate) }
 	witnessed := false
 	for path, f := range p.Proposed {
-		if f.OID == oid {
+		if match(f.OID) || match(f.Alternate) {
 			continue
 		}
-		if p.Before[path].OID == oid {
+		if match(p.Before[path].OID) {
 			return false
 		}
 		for _, origin := range s.DraftOrigins[path] {
-			if origin.OID != oid {
+			if !match(origin.OID) {
 				continue
 			}
 			target := s.Claims[path]
@@ -354,8 +383,8 @@ func (s *State) reviewedCopy(p *proposal, d LiveChange) bool {
 			if m == nil || m.To != path || !origin.ownedBy(target) || target.Generation != c.Generation || p.Leases[m.From] != c.Generation {
 				return false
 			}
-			together := target.ReviewedDraft != nil && target.ReviewedDraft.OID == oid
-			atRelease := target.Copy != nil && c.Copy != nil && *c.Copy == *target.Copy && c.Copy.OID == oid && m.Origin.OID == oid
+			together := target.ReviewedDraft != nil && target.ReviewedDraft.OID == origin.OID
+			atRelease := target.Copy != nil && c.Copy != nil && *c.Copy == *target.Copy && c.Copy.OID == origin.OID && match(m.Origin.OID)
 			if !together && !atRelease {
 				return false
 			}

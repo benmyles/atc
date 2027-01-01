@@ -3,6 +3,8 @@ package delivery
 import (
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -143,6 +145,44 @@ func (p ExportPlan) checkBase() error {
 	return git(r.Root).unchanged(p.Policy)
 }
 
+func (g git) unusedBranch(branch string) error {
+	// --exists also detects a dangling symbolic ref. A missing target is no
+	// reason to write through an alias to another branch.
+	ref := "refs/heads/" + branch
+	_, err := g.read("show-ref", "--exists", ref)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		return errors.New("review branch already exists or is not accessible")
+	}
+	// An unborn branch has no ref, but creating it would also change
+	// the HEAD of the worktree that has already checked it out.
+	worktrees, err := g.read("worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return err
+	}
+	if slices.Contains(strings.Split(worktrees, "\x00"), "branch "+ref) {
+		return errors.New("review branch is already checked out in a worktree")
+	}
+	return nil
+}
+
+func (p ExportPlan) checkDestination(r *gitstore.Repo) error {
+	if err := p.checkBase(); err != nil {
+		return err
+	}
+	if err := git(p.Root).unusedBranch(p.Branch); err != nil {
+		return err
+	}
+	key, err := destination(r, p.Destination)
+	if err != nil {
+		return err
+	}
+	if key != p.ParentIdentity {
+		return errors.New("export parent changed since approval")
+	}
+	return nil
+}
+
 // PreviewExport is read-only. No worktree, temporary index or mutable Git ref
 // is created until Export recomputes the plan and checks its approval.
 func PreviewExport(spec ExportSpec) (ExportPlan, error) {
@@ -168,12 +208,8 @@ func PreviewExport(spec ExportSpec) (ExportPlan, error) {
 	if err := g.branch(p.Branch); err != nil {
 		return p, err
 	}
-	// --exists also detects a dangling symbolic ref. A missing target is no
-	// reason to write through an alias to another branch.
-	_, err = g.read("show-ref", "--exists", "refs/heads/"+p.Branch)
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
-		return p, errors.New("review branch already exists or is not accessible")
+	if err := g.unusedBranch(p.Branch); err != nil {
+		return p, err
 	}
 	p.HeadRef, err = g.head()
 	if err != nil {
@@ -230,6 +266,11 @@ func PreviewExport(spec ExportSpec) (ExportPlan, error) {
 	if err != nil {
 		return p, err
 	}
+	if len(p.LFS) > 0 {
+		if _, err := deliveryStorage(r); err != nil {
+			return p, err
+		}
+	}
 	if err := g.relativeHooks(r, p.Base, p.Steps); err != nil {
 		return p, err
 	}
@@ -261,10 +302,29 @@ func mediaFor(repo *gitstore.Repo, revisions []string) ([]gitstore.LFSObject, er
 	return objects, nil
 }
 
-func hydrate(private, work *gitstore.Repo, rev string) error {
-	objects, err := private.LFSObjects(rev)
-	if err != nil || len(objects) == 0 {
+func verifyOrdinaryMedia(work *gitstore.Repo, objects []gitstore.LFSObject) error {
+	if len(objects) == 0 {
+		return nil
+	}
+	storage, err := deliveryStorage(work)
+	if err != nil {
 		return err
+	}
+	seen := map[gitstore.LFSObject]bool{}
+	for _, o := range objects {
+		if !seen[o] {
+			if err := o.WriteTo(storage, io.Discard); err != nil {
+				return fmt.Errorf("verify ordinary Git LFS object %s: %w", o.OID, err)
+			}
+			seen[o] = true
+		}
+	}
+	return nil
+}
+
+func hydrate(private, work *gitstore.Repo, rev string, objects map[string]gitstore.LFSObject) error {
+	if len(objects) == 0 {
+		return nil
 	}
 	entries, err := private.Entries(rev, nil)
 	if err != nil {
@@ -282,14 +342,22 @@ func hydrate(private, work *gitstore.Repo, rev string) error {
 
 // Only reviewed file blobs cross the boundary. In particular we never fetch a
 // private commit or expose a reference to private history in the human repo.
-func stage(private, work *gitstore.Repo, parent string, step Step, change Change) error {
+func (p ExportPlan) stage(private, work *gitstore.Repo, parent string, step Step, change Change) error {
 	entries, err := private.Entries(step.Tip, change.Paths)
 	if err != nil {
 		return err
 	}
+	objects, err := private.LFSObjects(step.Tip)
+	if err != nil {
+		return err
+	}
 	var total int
+	var changedMedia []gitstore.LFSObject
 	selection := make(map[string]gitstore.Captured, len(change.Paths))
 	for _, path := range change.Paths {
+		if object, ok := objects[path]; ok {
+			changedMedia = append(changedMedia, object)
+		}
 		entry := entries[path]
 		c := gitstore.Captured{Entry: entry}
 		if entry.OID != "" {
@@ -315,14 +383,23 @@ func stage(private, work *gitstore.Repo, parent string, step Step, change Change
 	if tree != change.Tree {
 		return errors.New("reconstructed Git tree differs from the approved task")
 	}
+	// A prior hook may have removed an object. Stop before the ordinary
+	// smudge filter can turn a local export into a remote download.
+	if err := verifyOrdinaryMedia(work, changedMedia); err != nil {
+		return err
+	}
 	g := git(work.Root)
+	// A previous commit hook can change a linked-only configuration.
+	if err := g.unchanged(p.Policy); err != nil {
+		return err
+	}
 	if _, err = g.read("read-tree", "-m", "-u", parent, tree); err != nil {
 		return fmt.Errorf("stage approved tree in new checkout: %w", err)
 	}
 	if index, err := g.read("write-tree"); err != nil || index != tree {
 		return errors.New("staged tree differs from the approved task")
 	}
-	if err = hydrate(private, work, step.Tip); err != nil {
+	if err = hydrate(private, work, step.Tip, objects); err != nil {
 		return err
 	}
 	return projection(work, tree)
@@ -389,7 +466,7 @@ func commit(p ExportPlan, work *gitstore.Repo, parent string, i int) (string, er
 	step, change := p.Steps[i], p.Changes[i]
 	private := &gitstore.Repo{Store: p.Store, Format: p.Format}
 	g := git(work.Root)
-	if err := stage(private, work, parent, step, change); err != nil {
+	if err := p.stage(private, work, parent, step, change); err != nil {
 		return "", err
 	}
 	if err := g.unchanged(p.Policy); err != nil {
@@ -482,8 +559,13 @@ func ExportChecked(spec ExportSpec, approval string, check func() error) (Export
 		}
 	}
 	if len(p.LFS) > 0 {
-		storage, err := r.LFSStorage()
+		storage, err := deliveryStorage(r)
 		if err != nil {
+			return e, err
+		}
+		// The cache location is part of the reviewed Git configuration.
+		// Recheck it after coordination and before the first media write.
+		if err = p.checkDestination(r); err != nil {
 			return e, err
 		}
 		for _, o := range p.LFS {
@@ -491,19 +573,26 @@ func ExportChecked(spec ExportSpec, approval string, check func() error) (Export
 				return e, fmt.Errorf("copy reviewed Git LFS object: %w", err)
 			}
 		}
-		if err = p.checkBase(); err != nil {
-			return e, err
-		}
 		if check != nil {
 			if err = check(); err != nil {
 				return e, err
 			}
 		}
 	}
+	baseMedia, err := r.LFSObjects(p.Base)
+	if err != nil {
+		return e, err
+	}
+	if err := verifyOrdinaryMedia(r, slices.Collect(maps.Values(baseMedia))); err != nil {
+		return e, err
+	}
+	if err = p.checkDestination(r); err != nil {
+		return e, err
+	}
 	if err := os.Mkdir(p.Destination, 0700); err != nil {
 		return e, err
 	}
-	if _, err := git(p.Root).read("worktree", "add", "--quiet", "--detach", "--checkout",
+	if _, err := git(p.Root).read("worktree", "add", "--quiet", "--detach", "--no-checkout",
 		"--", p.Destination, p.Base); err != nil {
 		return e, fmt.Errorf("create separate review worktree: %w", err)
 	}
@@ -522,10 +611,10 @@ func ExportChecked(spec ExportSpec, approval string, check func() error) (Export
 	if head, err := work.Head(); err != nil || head != p.Base {
 		return e, errors.New("review worktree did not start at the approved base")
 	}
-	if err := g.unchanged(p.Policy); err != nil {
+	if err := p.checkoutBase(g); err != nil {
 		return e, err
 	}
-	if err := hydrate(r, work, p.Base); err != nil {
+	if err := hydrate(r, work, p.Base, baseMedia); err != nil {
 		return e, err
 	}
 	// With skip-smudge Git cached the pointer's stat data during checkout.
@@ -554,10 +643,53 @@ func ExportChecked(spec ExportSpec, approval string, check func() error) (Export
 			return e, err
 		}
 	}
+	// A coordinator check may run long after the last commit hook. Keep
+	// changed candidates detached and reserve uncertainty for ref writes.
+	if err := inspectExport(e, "HEAD", p.LFS); err != nil {
+		return e, err
+	}
+	if err := p.checkBase(); err != nil {
+		return e, err
+	}
+	if err := g.unchanged(p.Policy); err != nil {
+		return e, err
+	}
+	if err := g.unusedBranch(p.Branch); err != nil {
+		return e, err
+	}
 	if err := p.attach(g, e); err != nil {
 		return e, fmt.Errorf("%w: %v", ErrExportUncertain, err)
 	}
 	return e, nil
+}
+
+func (p ExportPlan) checkoutBase(g git) error {
+	// A gitdir-specific include can change the filter commands or hooks
+	// selected only inside the new worktree. Check its configuration before
+	// checkout can invoke them. Relative hooks are populated by checkout.
+	config, err := g.read("config", "--null", "--list", "--includes")
+	if err != nil {
+		return err
+	}
+	if liveConfig, err := git(p.Root).read("config", "--null", "--list", "--includes"); err != nil || liveConfig != config {
+		return errors.New("linked worktree Git configuration differs from the reviewed policy")
+	}
+	if err := p.checkBase(); err != nil {
+		return err
+	}
+	if _, err := g.read("read-tree", "-m", "-u", p.Base); err != nil {
+		return fmt.Errorf("check out the approved base: %w", err)
+	}
+	if err := g.unchanged(p.Policy); err != nil {
+		return err
+	}
+	// Match worktree add's initial post-checkout arguments. Checking out
+	// an already detached HEAD would report the base as both revisions.
+	if _, err := g.read("hook", "run", "--ignore-missing", "post-checkout", "--",
+		strings.Repeat("0", len(p.Base)), p.Base, "1"); err != nil {
+		return fmt.Errorf("run review post-checkout hook: %w", err)
+	}
+	return g.unchanged(p.Policy)
 }
 
 func (p ExportPlan) attach(g git, e Exported) error {
@@ -579,7 +711,7 @@ func (p ExportPlan) attach(g git, e Exported) error {
 	if err := g.unchanged(p.Policy); err != nil {
 		return err
 	}
-	return InspectExport(e)
+	return inspectExport(e, ref, p.LFS)
 }
 
 // Valid reports whether the saved plan is internally consistent without
@@ -625,7 +757,7 @@ func InspectPlannedExport(p ExportPlan) (Exported, error) {
 	if err != nil || len(e.Commits) != len(p.Steps) {
 		return e, errors.New("export is incomplete or has an unexpected public history")
 	}
-	if err := InspectExport(e); err != nil {
+	if err := inspectExport(e, "refs/heads/"+e.Branch, p.LFS); err != nil {
 		return e, err
 	}
 	g := git(work.Root)
@@ -649,6 +781,12 @@ func InspectPlannedExport(p ExportPlan) (Exported, error) {
 // InspectExport checks the actual candidate again, independent of the private
 // task tip and any mutable branch names handed to the CLI.
 func InspectExport(e Exported) error {
+	// Verification can use private copies after the ordinary cache has
+	// been pruned. Export and recovery also check every planned payload.
+	return inspectExport(e, "refs/heads/"+e.Branch, nil)
+}
+
+func inspectExport(e Exported, expectedRef string, media []gitstore.LFSObject) error {
 	if e.PlanID == "" || len(e.Commits) == 0 || e.Commits[len(e.Commits)-1] != e.Commit {
 		return errors.New("missing completed export receipt")
 	}
@@ -664,8 +802,8 @@ func InspectExport(e Exported) error {
 		return errors.New("review worktree identity changed")
 	}
 	g := git(work.Root)
-	if ref, err := g.head(); err != nil || ref != "refs/heads/"+e.Branch {
-		return errors.New("review branch changed or is detached")
+	if ref, err := g.head(); err != nil || ref != expectedRef {
+		return errors.New("unexpected review branch or detached HEAD")
 	}
 	if head, err := work.Head(); err != nil || head != e.Commit {
 		return errors.New("approved export commit changed")
@@ -677,6 +815,9 @@ func InspectExport(e Exported) error {
 	chain, err := ordinary.FirstParentChain(e.Base, e.Commit)
 	if err != nil || !slices.Equal(chain, e.Commits) {
 		return errors.New("public history no longer matches the approved stack")
+	}
+	if err := verifyOrdinaryMedia(work, media); err != nil {
+		return err
 	}
 	return clean(work, e.Commit)
 }

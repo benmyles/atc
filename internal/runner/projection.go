@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,47 +139,96 @@ func (j *job) fetch() error {
 		}
 	}
 	sort.Strings(j.paths)
-	if err = j.attributes(); err != nil {
-		return err
-	}
-	if len(j.lfs) > 0 {
-		j.lfsPath, _ = executable("git-lfs", env["PATH"], j.req.Root)
-	}
-	if j.lfsPath != "" {
-		// Skip smudging and network access. Hydration always uses the
-		// retained object. A clean filter lets checks inspect Git diffs.
-		if _, err = j.git(nil, "config", "--local", "core.hooksPath", "/dev/null"); err != nil {
-			return err
-		}
-		if _, err = j.git(nil, "config", "--local", "lfs.storage", filepath.Join(j.home, "tmp", "lfs")); err != nil {
-			return err
-		}
-		// Git interprets clean drivers as shell snippets. Quote the exact
-		// executable from the sanitized PATH, including embedded quotes.
-		driver := "'" + strings.ReplaceAll(j.lfsPath, "'", "'\\''") + "' clean -- %f"
-		_, err = j.git(nil, "config", "--local", "filter.lfs.clean", driver)
-	}
-	return err
-}
-
-// A reviewed checkpoint may have added new attribute rules. Check this
-// revision before checkout even when the imported base was supported.
-func (j *job) attributes() error {
-	if len(j.paths) == 0 {
-		return nil
-	}
-	names := []byte(strings.Join(j.paths, "\x00") + "\x00")
-	args := []string{"check-attr", "--source=" + j.req.Commit, "-z", "--stdin"}
-	data, err := j.git(names, append(args, gitstore.ConversionAttributes()...)...)
-	if err != nil {
-		return err
-	}
-	tracked, err := gitstore.ParseAttributes(data, j.paths, true)
+	tracked, err := j.attributes(j.req.Commit, j.paths)
 	if err != nil {
 		return err
 	}
 	j.lfs, err = gitstore.ReadLFSPointers(j.req.Format, j.files, tracked, j.git)
-	return err
+	if err != nil {
+		return err
+	}
+	return j.configureLFS(env["PATH"], len(tracked) > 0)
+}
+
+func (j *job) configureLFS(searchPath string, needsLFS bool) error {
+	if !needsLFS && len(attributeRules(j.files)) > 0 {
+		// LFS checks can also run before the first matching file is
+		// added, or after the last one is removed. This is only a hint
+		// to prepare the helper. check-attr alone governs projection.
+		_, err := j.git(nil, "grep", "-q", "-F", "filter=lfs", j.req.Commit, "--", ":(glob)**/.gitattributes")
+		var exit *exec.ExitError
+		if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
+			return err
+		}
+		needsLFS = err == nil
+	}
+	if needsLFS {
+		j.lfsPath, _ = executable("git-lfs", searchPath, j.req.Root)
+	}
+	if j.lfsPath != "" {
+		// Skip smudging and network access. Hydration always uses the
+		// retained object. A clean filter lets checks inspect Git diffs.
+		if _, err := j.git(nil, "config", "--local", "core.hooksPath", "/dev/null"); err != nil {
+			return err
+		}
+		if _, err := j.git(nil, "config", "--local", "lfs.storage", j.lfsStorage()); err != nil {
+			return err
+		}
+		// Git expands %f before interpreting the clean driver as a shell
+		// snippet. Preserve both literal percent signs and single quotes.
+		escape := strings.NewReplacer("%", "%%", "'", "'\\''")
+		driver := "'" + escape.Replace(j.lfsPath) + "' clean -- %f"
+		_, err := j.git(nil, "config", "--local", "filter.lfs.clean", driver)
+		return err
+	}
+	if j.slot.Revision == "" {
+		return nil
+	}
+	// The previous checkout may have used Git LFS or a different
+	// toolchain. Give an ordinary replay the same config as a fresh
+	// slot, including when the old helper is no longer on PATH.
+	keys, err := j.git(nil, "config", "--local", "--name-only", "-z", "--list")
+	if err != nil {
+		return err
+	}
+	for key := range strings.SplitSeq(string(keys), "\x00") {
+		// Git LFS itself also records lfs.repositoryformatversion.
+		if key == "core.hookspath" || key == "filter.lfs.clean" || strings.HasPrefix(key, "lfs.") {
+			if _, err := j.git(nil, "config", "--local", "--unset-all", key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (j *job) lfsStorage() string {
+	return filepath.Join(j.home, "tmp", "lfs")
+}
+
+// A reviewed checkpoint may have added new attribute rules. Check this
+// revision before checkout even when the imported base was supported.
+func (j *job) attributes(commit string, paths []string) (map[string]bool, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	names := []byte(strings.Join(paths, "\x00") + "\x00")
+	args := []string{"check-attr", "--source=" + commit, "-z", "--stdin"}
+	data, err := j.git(names, append(args, gitstore.ConversionAttributes()...)...)
+	if err != nil {
+		return nil, err
+	}
+	return gitstore.ParseAttributes(data, paths, true)
+}
+
+func attributeRules(files map[string]gitstore.Entry) map[string]gitstore.Entry {
+	rules := map[string]gitstore.Entry{}
+	for name, entry := range files {
+		if filepath.Base(name) == ".gitattributes" {
+			rules[name] = entry
+		}
+	}
+	return rules
 }
 
 // Keep tracked paths from the current index until Git switches commits.
@@ -196,6 +246,25 @@ func (j *job) clean(kept []string) error {
 	parents := map[string]bool{}
 	for name := range old {
 		keep[name] = true
+	}
+	if j.slot.Revision != j.req.Commit && !maps.Equal(attributeRules(old), attributeRules(j.files)) {
+		// A forced checkout can still leave an expanded asset in place
+		// if its blob ID is unchanged. Make Git restore the literal blob
+		// when the target no longer expands that path.
+		var unchanged []string
+		for _, name := range j.paths {
+			prev := old[name]
+			if _, expanded := j.lfs[name]; !expanded && prev.OID == j.files[name].OID && prev.Mode != "120000" {
+				unchanged = append(unchanged, name)
+			}
+		}
+		tracked, err := j.attributes(j.slot.Revision, unchanged)
+		if err != nil {
+			return err
+		}
+		for name := range tracked {
+			delete(keep, name)
+		}
 	}
 	for _, name := range kept {
 		keep[name] = true
@@ -225,7 +294,7 @@ func (j *job) clean(kept []string) error {
 				if err := visit(name); err != nil {
 					return err
 				}
-			} else if err := root.RemoveAll(name); err != nil {
+			} else if err := removeScratch(root, name); err != nil {
 				return err
 			}
 		}
@@ -262,8 +331,30 @@ func (j *job) checkout() error {
 		}
 	}
 	if j.lfsPath != "" {
+		if len(j.lfs) == 0 {
+			// An empty stream lets Git LFS initialize its own local
+			// metadata before validation, even with no payload to clean.
+			if _, err := j.git(nil, "lfs", "clean"); err != nil {
+				return fmt.Errorf("initialize Git LFS: %w", err)
+			}
+		}
 		if _, err = j.git(nil, "update-index", "--refresh"); err != nil {
 			return fmt.Errorf("refresh Git LFS index: %w", err)
+		}
+		// Git can skip the clean filter on an unchanged file, but the
+		// temporary media cache starts empty on every run. Verify or
+		// populate each distinct object for commands like git lfs fsck.
+		cached := make(map[gitstore.LFSObject]bool)
+		for _, o := range j.lfs {
+			if err := j.ctx.Err(); err != nil {
+				return err
+			}
+			if !cached[o] {
+				if err := projection.ExportLFS(j.lfsStorage(), o); err != nil {
+					return fmt.Errorf("populate temporary Git LFS cache: %w", err)
+				}
+				cached[o] = true
+			}
 		}
 	}
 	j.slot.Revision = j.req.Commit

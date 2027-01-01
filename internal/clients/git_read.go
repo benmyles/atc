@@ -44,9 +44,16 @@ func gitRead(args []string) bool {
 			"check-attr", "check-ignore", "check-mailmap", "check-ref-format", "get-tar-commit-id", "patch-id", "var", "version", "help":
 			return true
 		case "hash-object":
-			for _, flag := range args {
+			for i := 0; i < len(args); i++ {
+				flag := args[i]
 				if flag == "--" {
 					break
+				}
+				// A path value can itself be "--". Git also accepts
+				// unambiguous abbreviations of its long options.
+				if len(flag) > 2 && strings.HasPrefix("--path", flag) {
+					i++
+					continue
 				}
 				if strings.HasPrefix(flag, "-") && !strings.HasPrefix(flag, "--") && strings.Contains(flag, "w") {
 					return false
@@ -54,7 +61,9 @@ func gitRead(args []string) bool {
 			}
 			return true
 		case "fsck", "fsck-objects":
-			return !slices.Contains(args, "--lost-found")
+			return !slices.ContainsFunc(args, func(flag string) bool {
+				return len(flag) > 2 && strings.HasPrefix("--lost-found", flag)
+			})
 		case "branch", "tag":
 			return listRefs(args)
 		case "config":
@@ -103,13 +112,15 @@ func lfsRead(args []string) bool {
 	if len(args) == 0 {
 		return true
 	}
+	help := len(args) == 2 && (args[1] == "-h" || args[1] == "--help")
 	switch args[0] {
 	case "version", "env", "help", "--version", "--help", "ls-files", "status", "locks", "pointer":
 		return true
 	case "track":
-		return len(args) == 1
+		// Even listing patterns and --dry-run can install Git hooks.
+		return help
 	case "logs":
-		return len(args) == 1 || args[1] == "last" || args[1] == "show"
+		return help || len(args) == 1 || args[1] == "last" || args[1] == "show"
 	}
 	return false
 }

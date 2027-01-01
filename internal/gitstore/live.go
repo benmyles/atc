@@ -259,13 +259,13 @@ func (r *Repo) CheckIndex(base string, paths []string) error {
 	return nil
 }
 
-const driverPattern = `filter\..*\.(clean|process)|filter\.lfs\.smudge`
+const driverPattern = `filter\..*\.(clean|process)|filter\.lfs\.smudge|lfs\.extension\..*\.(clean|smudge)`
 
 var errDrivers = fmt.Errorf("%w. Only standard Git LFS filter commands are supported", ErrUnsupportedCheckout)
 
-// Permit the stock settings written by git lfs install, including
+// StandardLFSDriver recognizes the stock settings written by git lfs install, including
 // --skip-smudge. Never treat the driver name alone as an authorization.
-func standardLFSDriver(key, value string) bool {
+func StandardLFSDriver(key, value string) bool {
 	switch key {
 	case "filter.lfs.clean":
 		return value == "git-lfs clean -- %f" || value == "git-lfs clean %f"
@@ -428,14 +428,14 @@ func (r Repo) InspectCheckout(base string) (map[string]LFSObject, error) {
 			return nil, err
 		}
 	}
-	for path, o := range objects {
-		f, err := r.sourceLFS(path, o, "", false)
+	for o, paths := range mediaSources(objects) {
+		f, err := r.sourceLFS(paths, o, "", false)
 		if err == nil {
 			err = o.copy(io.Discard, f)
 			f.Close()
 		}
 		if err != nil && (r.Store == "" || r.WriteLFS(o, io.Discard) != nil) {
-			return objects, fmt.Errorf("%w. Git LFS object %s for %q missing or corrupt. Fetch or restore the object and retry", ErrUnsupportedCheckout, o.OID, path)
+			return objects, fmt.Errorf("%w. Git LFS object %s for %q missing or corrupt. Fetch or restore the object and retry", ErrUnsupportedCheckout, o.OID, paths[0])
 		}
 	}
 	return objects, nil
@@ -459,8 +459,11 @@ func (r *Repo) CheckSettings() error {
 	effective := map[string]string{}
 	for _, record := range settings {
 		key, value, _ := strings.Cut(record, "\n")
-		if strings.HasPrefix(key, "filter.") && !standardLFSDriver(key, value) {
+		if strings.HasPrefix(key, "filter.") && !StandardLFSDriver(key, value) {
 			return errDrivers
+		}
+		if strings.HasPrefix(key, "lfs.extension.") {
+			return fmt.Errorf("%w. Git LFS extension transforms require separate review", ErrUnsupportedCheckout)
 		}
 		effective[key] = value
 	}
@@ -499,7 +502,12 @@ func (r *Repo) checkLocalAttributes() error {
 	if err != nil {
 		return err
 	}
-	raw, err := (command{dir: r.Root}).run("ls-files", "-z", "--cached")
+	head, err := r.Head()
+	if err != nil {
+		return err
+	}
+	// A staged deletion must not hide a committed rule or its payload.
+	raw, err := (command{dir: r.Root}).run("ls-files", "-z", "--cached", "--with-tree="+head)
 	if err != nil {
 		return err
 	}
@@ -508,10 +516,74 @@ func (r *Repo) checkLocalAttributes() error {
 		return err
 	}
 	tracked, err := attributes(r.Root, source, paths, true)
-	if err == nil && len(tracked) != 0 {
+	if err != nil || len(paths) == 0 {
+		return err
+	}
+	if len(tracked) != 0 {
 		return fmt.Errorf("%w. Git LFS requires versioned attributes", ErrUnsupportedCheckout)
 	}
-	return err
+	return r.checkMaskedFilters(head, paths, raw)
+}
+
+// An empty tree cannot distinguish !filter from an absent rule. Ask Git
+// for the filters that would apply without info/attributes, including
+// macros. A harmless reset on an ordinary file should still work.
+func (r *Repo) checkMaskedFilters(head string, paths []string, raw []byte) error {
+	dir, err := r.scratchDir("atc-attributes-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	if _, err := (command{dir: dir}).run("init", "--bare", "--quiet", "--template=", "--object-format="+r.Format, "--initial-branch=atc"); err != nil {
+		return err
+	}
+	// Only the disposable repository borrows objects, read-only.
+	alt := filepath.Join(dir, "objects", "info", "alternates")
+	if err := os.MkdirAll(filepath.Dir(alt), 0700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(alt, []byte(filepath.Join(r.CommonDir, "objects")+"\n"), 0600); err != nil {
+		return err
+	}
+	for _, view := range []struct {
+		index   string
+		options []string
+	}{
+		{"", []string{"--source=" + head}},
+		{filepath.Join(r.GitDir, "index"), []string{"--cached"}},
+		{emptyAttributeIndex, nil},
+	} {
+		cmd := command{dir: r.Root, index: view.index, input: raw}
+		args := []string{"--git-dir=" + dir, "--work-tree=" + r.Root, "check-attr", "-z", "--stdin"}
+		args = append(args, view.options...)
+		out, err := cmd.run(append(args, ConversionAttributes()...)...)
+		if err != nil {
+			return err
+		}
+		plain, err := ParseAttributes(out, paths, false)
+		if err != nil {
+			return err
+		}
+		if len(plain) == 0 {
+			continue
+		}
+		candidates := make([]string, 0, len(plain))
+		for _, path := range paths {
+			if plain[path] {
+				candidates = append(candidates, path)
+			}
+		}
+		effective, err := queryAttributes(cmd, candidates, false, view.options...)
+		if err != nil {
+			return err
+		}
+		for _, path := range candidates {
+			if !effective[path] {
+				return fmt.Errorf("%w. Git info/attributes masks the Git LFS filter for %q", ErrUnsupportedCheckout, path)
+			}
+		}
+	}
+	return nil
 }
 
 // LiveView batches attribute lookup for one observation. Do not reuse it
@@ -522,38 +594,43 @@ func (r Repo) LiveView(paths []string) (*Repo, error) {
 	return &r, err
 }
 
-// Raw status compares hydrated files against Git pointer blobs. Remove
-// only unstaged false positives under HEAD's rules. Keep staged work and
-// untracked files protected, regardless of live attribute edits.
+// Raw status compares hydrated files against Git pointer blobs. The second
+// column describes changes since staging, so compare with the index's rules
+// and entries. Preserve the first column even for matching expanded files.
 func (r *Repo) cleanStatus(changes map[string]string, err error) (map[string]string, error) {
 	if err != nil || len(changes) == 0 {
 		return changes, err
 	}
 	var paths []string
 	for path, xy := range changes {
-		if xy == " M" {
+		if xy[1] == 'M' {
 			paths = append(paths, path)
 		}
 	}
 	if len(paths) == 0 {
 		return changes, nil
 	}
-	head, err := r.Head()
-	if err != nil {
-		return nil, err
-	}
-	tracked, err := attributes(r.Root, head, paths, false)
+	tracked, err := queryAttributes(command{dir: r.Root}, paths, false, "--cached")
 	if err != nil || len(tracked) == 0 {
 		return changes, err
 	}
-	entries, err := r.entriesAt(r.Root, head, paths)
+	raw, _, err := r.index()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := r.parseEntries(raw, true, paths)
 	if err != nil {
 		return nil, err
 	}
 	for path := range tracked {
 		f, err := r.CaptureAs(path, true)
-		if err == nil && f.Entry == entries[path] {
+		if err != nil || f.OID == "" || f.Entry != entries[path] {
+			continue
+		}
+		if xy := changes[path]; xy[0] == ' ' {
 			delete(changes, path)
+		} else {
+			changes[path] = xy[:1] + " "
 		}
 	}
 	return changes, nil
@@ -569,17 +646,28 @@ func nulNames(paths []string, prefix string) []byte {
 	return input.Bytes()
 }
 
+// Git normally falls back to the live index for missing attributes.
+// A worker who deleted a rule needs the working tree's actual rules.
+// A nonnumeric Linux procfs descriptor name is always absent, so
+// Git sees an empty index without creating any temporary files.
+const emptyAttributeIndex = "/proc/self/fd/atc-empty-index"
+
 func attributes(dir, source string, paths []string, strict bool) (map[string]bool, error) {
+	if source != "" {
+		return queryAttributes(command{dir: dir}, paths, strict, "--source="+source)
+	}
+	return queryAttributes(command{dir: dir, index: emptyAttributeIndex}, paths, strict)
+}
+
+func queryAttributes(cmd command, paths []string, strict bool, options ...string) (map[string]bool, error) {
 	tracked := map[string]bool{}
 	if len(paths) == 0 {
 		return tracked, nil
 	}
-	args := []string{"check-attr", "-z", "--stdin"}
-	if source != "" {
-		args = append(args, "--source="+source)
-	}
+	args := append([]string{"check-attr", "-z", "--stdin"}, options...)
+	cmd.input = nulNames(paths, "")
 	args = append(args, ConversionAttributes()...)
-	raw, err := (command{dir: dir, input: nulNames(paths, "")}).run(args...)
+	raw, err := cmd.run(args...)
 	if err != nil {
 		return nil, err
 	}

@@ -13,20 +13,15 @@ var (
 	labelRE   = regexp.MustCompile(`^[a-zA-Z0-9_./:@+][a-zA-Z0-9_./:@+-]{0,149}$`)
 	psATC     = regexp.MustCompile(`(?i)^[ \t]*(?:&[ \t]+)?(?:[^ \t"'\n]*[/\\])?atc(?:\.exe)?[ \t]+--as(?:[ \t]+|=)([^\s;|&]+)[ \t]+`)
 	psLiteral = regexp.MustCompile(`(?i)^[ \t]*(?:&[ \t]+)?(?:[^ \t"'\n]*[/\\])?atc(?:\.exe)?[ \t]+([a-z0-9_./:@+= \t-]+)$`)
-	psGit     = regexp.MustCompile(`(?i)^[ \t]*(?:&[ \t]+)?(?:[^ \t"'\n]*[/\\])?(git(?:-lfs)?)(?:\.exe)?(?:\s|$)`)
+	psToken   = regexp.MustCompile(`(?:[^\s"';|&]+|"[^"]*"|'[^']*')+|[;|&\n]`)
 )
 
 // A cooperative check for recognizable direct Git commands, not a shell
 // sandbox. Never expand variables, evaluate scripts or log the original text.
 func inspectShell(command string, powerShell bool) (label string, git, replace bool) {
 	if powerShell {
-		for _, part := range strings.FieldsFunc(command, func(r rune) bool { return strings.ContainsRune(";|&\n", r) }) {
-			if match := psGit.FindStringSubmatch(part); match != nil {
-				args := strings.Fields(part[len(match[0]):])
-				if !readOnly(strings.ToLower(match[1]), args) {
-					return "", true, false
-				}
-			}
+		if blockedPowerShellGit(command) {
+			return "", true, false
 		}
 		if m := psLiteral.FindStringSubmatch(command); m != nil {
 			if name, fresh := startBinding(strings.Fields(m[1])); name != "" {
@@ -64,6 +59,41 @@ func inspectShell(command string, powerShell bool) (label string, git, replace b
 		}
 	}
 	return "", false, false
+}
+
+// Keep quoted PowerShell arguments together, including a command path
+// following the call operator (&). Never evaluate a script or expression.
+func blockedPowerShellGit(command string) bool {
+	var name string
+	var args []string
+	blocked := func() bool {
+		return (name == "git" || name == "git-lfs") && !readOnly(name, args)
+	}
+	for {
+		pos := psToken.FindStringIndex(command)
+		if pos == nil {
+			return blocked()
+		}
+		word := command[pos[0]:pos[1]]
+		command = command[pos[1]:]
+		if len(word) == 1 && strings.ContainsAny(word, ";|&\n") {
+			if blocked() {
+				return true
+			}
+			name, args = "", args[:0]
+			continue
+		}
+		arg := strings.Trim(word, "'\"")
+		if name == "" {
+			base := path.Base(strings.ReplaceAll(arg, `\`, "/"))
+			name = strings.TrimSuffix(strings.ToLower(base), ".exe")
+		} else if name == "git" || name == "git-lfs" {
+			if word[0] != '\'' && strings.HasPrefix(arg, "$") {
+				arg = "" // Unknown value, as for a Bash expansion.
+			}
+			args = append(args, arg)
+		}
+	}
 }
 
 // The CLI accepts worker labels on either side of a start command.
@@ -135,16 +165,31 @@ func blockedGit(args []*syntax.Word) bool {
 		case "git", "git.exe", "git-lfs", "git-lfs.exe":
 			words := make([]string, len(args))
 			for i, w := range args {
-				words[i] = literal(w)
+				// The output path may be dynamic. The literal flag
+				// already tells us that Git will write a file.
+				if prefix, complete := literalPrefix(w.Parts); complete || strings.HasPrefix(prefix, "--output=") {
+					words[i] = prefix
+				}
 			}
 			return !readOnly(strings.TrimSuffix(name, ".exe"), words)
 		case "command", "env", "exec", "sudo":
 			for len(args) > 0 {
-				s := literal(args[0])
+				s, complete := literalPrefix(args[0].Parts)
+				if name == "env" && strings.Contains(s, "=") {
+					args = args[1:] // The assignment value may be dynamic.
+					continue
+				}
+				if !complete {
+					break
+				}
 				if name == "command" && (s == "-v" || s == "-V") {
 					return false // executable lookup
 				}
-				if !strings.HasPrefix(s, "-") && !(name == "env" && strings.Contains(s, "=")) {
+				if name == "env" && (s == "-u" || s == "--unset" || s == "-C" || s == "--chdir") && len(args) > 1 {
+					args = args[2:]
+					continue
+				}
+				if !strings.HasPrefix(s, "-") {
 					break
 				}
 				args = args[1:]
@@ -214,17 +259,36 @@ func binding(stmt *syntax.Stmt) (label string, setup, replace bool) {
 }
 
 func literal(w *syntax.Word) string {
-	if len(w.Parts) == 1 {
-		switch p := w.Parts[0].(type) {
+	if s, complete := literalPrefix(w.Parts); complete {
+		return s
+	}
+	return ""
+}
+
+// Join adjacent literal and quoted parts without evaluating expansions.
+func literalPrefix(parts []syntax.WordPart) (string, bool) {
+	var b strings.Builder
+	for _, part := range parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			b.WriteString(p.Value)
 		case *syntax.SglQuoted:
-			if !p.Dollar {
-				return p.Value
+			if p.Dollar {
+				return b.String(), false
 			}
+			b.WriteString(p.Value)
 		case *syntax.DblQuoted:
-			if !p.Dollar {
-				return (&syntax.Word{Parts: p.Parts}).Lit()
+			if p.Dollar {
+				return b.String(), false
 			}
+			s, complete := literalPrefix(p.Parts)
+			b.WriteString(s)
+			if !complete {
+				return b.String(), false
+			}
+		default:
+			return b.String(), false
 		}
 	}
-	return w.Lit()
+	return b.String(), true
 }
