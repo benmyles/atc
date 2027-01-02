@@ -53,7 +53,7 @@ func (r *Receipt) err() error {
 	if r.passed() {
 		return nil
 	}
-	msg := fmt.Sprintf("request %d: %s; %s", r.Request, r.Result.Outcome, first(r.Result.Diagnostic, r.Result.Validation))
+	msg := fmt.Sprintf("request %d %s. %s", r.Request, r.Result.Outcome, first(r.Result.Diagnostic, r.Result.Validation))
 	switch r.Result.Outcome {
 	case "setup":
 		return missing("%s", msg)
@@ -69,7 +69,7 @@ func (r *Receipt) err() error {
 		return failure(assertion, "%s", msg)
 	}
 	if !r.Result.Valid {
-		return failure(invalid, "%s", msg)
+		return failure(invalid, "request %d has invalid inputs (command %s). %s", r.Request, r.Result.Outcome, first(r.Result.Validation, r.Result.Diagnostic))
 	}
 	return failure(assertion, "%s", msg)
 }
@@ -89,7 +89,7 @@ func (a *App) selectInputs(o options, s *State) ([]Input, []string, error) {
 	for _, k := range []string{"task", "each", "workspace", "stack", "checkpoint", "export"} {
 		if o.has(k) {
 			if kind != "" {
-				return nil, nil, bad("select exactly one check target")
+				return nil, nil, bad("select exactly one check target. Use --%s or --%s separately. See atc help check", kind, k)
 			}
 			kind = k
 		}
@@ -199,6 +199,9 @@ func (a *App) selectInputs(o options, s *State) ([]Input, []string, error) {
 		}
 	}
 	if len(inputs) == 0 {
+		if len(untested) > 0 {
+			return nil, untested, missing("%s. Checkpoint the intended changes before verification. Inspect atc --as %s status", strings.Join(untested, ", "), a.worker)
+		}
 		return nil, untested, missing("no checkpointed inputs to verify")
 	}
 	// Audit a multi-task selection together so a shared Git LFS payload
@@ -297,7 +300,7 @@ func (a *App) finalFingerprint(s *State, in Input) (string, error) {
 		return "", err
 	}
 	if len(s.Claims) > 0 || len(s.Drafts) > 0 {
-		return "", conflict("release active claims and resolve drafts before a final")
+		return "", conflict("release active claims and resolve drafts before a final. Inspect atc status for outstanding paths and owners")
 	}
 	if err := a.checkIdentity(); err != nil {
 		return "", err

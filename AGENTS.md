@@ -5,7 +5,8 @@ ATC is a local coordinator for coding agents in a shared checkout. The Go CLI li
 ## Start here
 
 - Run `atc doctor --json` if ATC is installed. In an initialized checkout, use the installed `atc` on `PATH` for coordination and version control. Check `atc status`, start your assigned task and claim exact paths before editing. Review `atc diff --mine` before checkpointing. See `atc help lead` and `atc help worker` for the workflow.
-- Exercise development builds such as `bin/atc` in disposable repositories with separate state. Keep the installed coordinator stable while workers are active.
+- In a native client, start with a standalone `atc --as W1 start 12` using your actual label and task. Keep that label on each call. Use the checkout root to copy displayed paths. For handed-off drafts, use one `read` per path, then `claim --review` the whole group together. Send progress to the default lead with `task note 12 TEXT --to lead`. Labels are case-sensitive. Reserve `task ask` for blocking decisions.
+- Exercise development builds such as `bin/atc` in disposable repositories with separate state. Keep the installed coordinator stable while workers are active. Project hooks allow common read-only Git commands. Use the Go and Python fixtures for Git writes in disposable projects. A direct Git write in a client shell can be denied even when it targets another directory.
 - Read [README.md](README.md) and the relevant section of [ATC_DESIGN.md](ATC_DESIGN.md).
 - For changes to storage, checkout ownership, integration or export, read [GIT_PROTOCOL.md](GIT_PROTOCOL.md).
 - Follow the acceptance cases for your increment in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
@@ -25,6 +26,8 @@ ATC is a local coordinator for coding agents in a shared checkout. The Go CLI li
 ## Agent usability
 
 Treat repeated help lookups, rejected commands and misunderstandings as product feedback. When an agent makes a mistake, reproduce the interaction in a disposable checkout, improve the relevant default, guidance or error at its source, and add a regression or an executable example. Check the recovery path too. Keep claims, full plan validation, review and publication boundaries intact. Use synthetic examples and summarized counts. Keep raw sessions private and never change a running team's frozen build.
+
+For separately authorized individual usability exercises, follow the [controller guide](experiments/swarm/CONTROLLER.md#individual-usability-sessions). Verify the resulting files, inbox recipients and applicable receipts independently. Keep the [individual observations](docs/agent-usability.md) separate from the closed team study.
 
 ## Everyday validation
 

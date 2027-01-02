@@ -22,7 +22,7 @@ func hook(o options) int {
 	var notices []string
 	if err == nil && ev.Kind != "other" {
 		if ev.Kind == "direct-git" {
-			err = conflict("use atc for Git changes in this checkout. Only recognized read-only Git commands are allowed")
+			err = conflict("the shell hook allows only recognized read-only Git commands, even outside the checkout. Use atc for project changes. For disposable repositories, use your project's test fixtures")
 		} else {
 			var a *App
 			a, err = discover(first(ev.Cwd, "."))
@@ -39,6 +39,19 @@ func hook(o options) int {
 	}
 	return 0
 }
+
+// A native ID stays retired even when a client resumes the same conversation
+// or subagent. Old calls must never attach to a newer worker session.
+func retiredClient(worker string, current *Session) error {
+	if current == nil {
+		return conflict("the ATC session for %[1]s ended. This client cannot reattach, even with --new. "+
+			"In a fresh client session or new subagent, run atc --as %[1]s start TASK by itself as the first labeled command", worker)
+	}
+	return conflict("worker %[1]s now has a different session. Resume in the current client. "+
+		"For a coordinated replacement, have the worker release its claims, then run atc --as %[1]s start TASK --new "+
+		"by itself as the first labeled command in a fresh client session or new subagent", worker)
+}
+
 func (a *App) bind(ev clients.Event) error {
 	if !safeLabel(ev.Worker) || ev.Session == "" {
 		return bad("missing worker or client session ID")
@@ -55,10 +68,16 @@ func (a *App) bind(ev clients.Event) error {
 		}
 		if err == nil {
 			if w != ev.Worker {
-				return conflict("this client is already bound to %s", w)
+				return conflict("this client is already bound to %s. Use a fresh client session or new subagent for %s", w, ev.Worker)
 			}
 			se := s.Sessions[w]
-			if se == nil && ev.NewSession && strings.HasPrefix(id, replacementPrefix) {
+			if strings.HasPrefix(id, replacementPrefix) && (se == nil || id == replacementPrefix+se.ID) {
+				if !ev.NewSession {
+					return conflict("replacement pending. Once the previous worker releases its claims or stops, retry atc --as %s start TASK --new by itself in this client", w)
+				}
+				if se != nil {
+					return nil
+				}
 				// The previous worker may have stopped to release its
 				// claims. A repeated explicit replacement can now start
 				// from an empty label if no other editor got there first.
@@ -74,14 +93,8 @@ func (a *App) bind(ev clients.Event) error {
 				}
 				return nil
 			}
-			if se != nil && id == replacementPrefix+se.ID {
-				if !ev.NewSession {
-					return conflict("replacement pending. Use atc --as %s start TASK --new after the current worker releases its claims", w)
-				}
-				return nil
-			}
 			if id != "" && (se == nil || se.ID != id) {
-				return conflict("worker session ended or was replaced. Bind a fresh client")
+				return retiredClient(w, se)
 			}
 			if id != "" && ev.NewSession {
 				return conflict("this client is already bound. Use atc --as %s start TASK to resume or switch tasks. Use --new from a fresh client for a replacement", w)
@@ -111,6 +124,9 @@ func (a *App) bind(ev clients.Event) error {
 	})
 }
 func (a *App) handleHook(ev clients.Event) ([]string, error) {
+	if ev.Session == "" && (ev.Kind == "bind" || ev.Kind == "write") {
+		return nil, conflict("%s did not supply a session ID. Check the client hook configuration and start a fresh session that provides an ID", ev.Host)
+	}
 	if ev.Kind == "bind" {
 		return nil, a.bind(ev)
 	}
@@ -120,10 +136,13 @@ func (a *App) handleHook(ev clients.Event) ([]string, error) {
 	}
 	if err == sql.ErrNoRows || a.session == "" || strings.HasPrefix(a.session, replacementPrefix) {
 		if ev.Kind == "write" {
+			if err == sql.ErrNoRows {
+				return nil, conflict("before editing, run atc --as WORKER start TASK by itself with your assigned label and task number")
+			}
 			if strings.HasPrefix(a.session, replacementPrefix) {
 				return nil, conflict("start the replacement session with atc --as %s start TASK --new before editing", a.worker)
 			}
-			return nil, conflict("bind with atc --as WORKER start TASK before editing")
+			return nil, conflict("before editing, run atc --as %s start TASK by itself with your assigned task number", a.worker)
 		}
 		if ev.Kind == "stop" && ev.Session != "" {
 			// Delayed events from an editor that closed before its first
@@ -145,7 +164,7 @@ func (a *App) handleHook(ev clients.Event) ([]string, error) {
 	se, err := a.sessionFor(s)
 	if err != nil {
 		if ev.Kind == "write" {
-			return nil, conflict("worker session ended or was replaced. Bind a fresh client")
+			return nil, retiredClient(a.worker, s.Sessions[a.worker])
 		}
 		return nil, nil
 	}
@@ -237,11 +256,16 @@ func (a *App) handleHook(ev clients.Event) ([]string, error) {
 		return nil, err
 	}
 	var notices []string
-	for _, n := range inbox["events"].([]Event) {
+	events := inbox["events"].([]Event)
+	for _, n := range events {
 		notices = append(notices, fmt.Sprintf("Inbox %d %s", n.Seq, display(n.Action)))
 	}
 	if len(notices) > 0 {
-		notices = append(notices, fmt.Sprintf("See atc --as %s inbox.", a.worker))
+		seq := "SEQ"
+		if len(events) == 1 {
+			seq = fmt.Sprint(events[0].Seq)
+		}
+		notices = append(notices, fmt.Sprintf("See atc --as %[1]s inbox. After handling each notice, run atc --as %[1]s inbox --ack %[2]s.", a.worker, seq))
 	}
 	return notices, nil
 }

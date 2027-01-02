@@ -254,7 +254,7 @@ func (r *Repo) Validate(from, to string, selection map[string]Captured) error {
 			}
 			oid, err := blobID(r.Format, f.LFS.pointer())
 			if err != nil || oid != f.OID {
-				return fmt.Errorf("Git LFS object differs from the reviewed pointer at %q", path)
+				return fmt.Errorf("recorded Git LFS object differs from the reviewed pointer at %q", path)
 			}
 		}
 		if f.OID == "" || f.OID == empty {
@@ -269,11 +269,15 @@ func (r *Repo) Validate(from, to string, selection map[string]Captured) error {
 		// as LFS. Ordinary text can itself be a valid pointer. Never let
 		// an unselected rule silently change what those bytes mean.
 		if tracked[path] != (f.LFS != nil) {
-			return fmt.Errorf("Git LFS tracking for %q differs from the proposed tree. Include the matching .gitattributes or stack on its task", path)
+			return trackingMismatch(path)
 		}
 	}
 	_, err = lfsPointers(r.Store, r.Format, unchecked, tracked)
 	return err
+}
+
+func trackingMismatch(path string) error {
+	return fmt.Errorf("inconsistent Git LFS tracking for %q in the proposed tree. Include the matching .gitattributes or stack on its task", path)
 }
 
 func trackingSelectionError(action, path string) error {

@@ -166,6 +166,10 @@ atc --as W1 claim src/session.ts test/session.test.ts
 
 The pre-tool hook reads the label from a direct `atc --as W1 ...` invocation.
 For a literal start it also recognizes `atc start 12 --as W1`.
+A single labeled inspection can bind the client. A group of read-only
+inspections naming several workers leaves the choice open. Keep each
+worker in its own client. A replacement must identify one worker
+unambiguously. Run the replacement start by itself.
 It never evaluates the shell script. Use the same label on subsequent calls.
 A prompt, a shell variable, a quoted command example and the launcher's
 environment alone do not bind a hook session. The opaque binding includes the
@@ -180,7 +184,8 @@ claim paths in the shell first. Such callbacks cannot renew leases.
 Inspect `atc --as W1 inbox` and acknowledge a handled notice with
 `atc --as W1 inbox --ack N`. Reminders and board refreshes leave notices
 pending. Use `atc --as W1 task note 12 "Ready" --to W2` for a nonblocking
-message. `task ask` stops the whole task until `task answer`. Review your
+message. To notify the default lead use `--to lead`. Labels match exactly.
+`task ask` stops the whole task until `task answer`. Review your
 own live files with `atc --as W1 diff --mine`. A checkpoint automatically
 ends the captured claims. Consult `status --mine` for remaining work.
 For a change in ownership use the handoff workflow. Use a fresh
@@ -191,16 +196,26 @@ stay pending until the new session starts. If the previous worker had
 active claims, retry that command after release. In an already bound
 client use `atc --as W1 start 12` to resume or switch tasks.
 
-A stopped or expired worker's
-changed files need review. Re-read the drafts and explicitly reclaim the
-reviewed paths with `atc --as W1 claim --review FILE` before editing.
+A native client whose binding has been retired cannot use `--new` to
+reattach. Start a fresh client or subagent. If the old worker has
+stopped, use a normal standalone start. For a takeover of an existing
+session, use the replacement procedure above.
+
+A stopped or expired worker's changed files need review. Run
+`atc --as W1 read FILE` once per draft, including any absent move source.
+Use `atc --as W1 claim --review FILE...` for the group before editing.
+Run from the checkout root to use paths as displayed.
 
 ## Read-only Git commands
 
 The shell hook allows Git inspection, including `git status`, `git diff`,
 `git log`, `git show`, `git ls-files`, `git branch --list`,
-`git config --get` and `git lfs ls-files`. These commands inspect the
-ordinary checkout. Use `atc status`, `atc diff` and `atc show` for private
+`git config --get` and `git lfs ls-files`. You can also inspect tags
+with `git tag -n`, list sparse paths, use `git submodule --quiet status`,
+and run `git bundle list-heads` or `git bundle verify`. Use a standalone
+help flag for supported actions, such as `git commit -h` or
+`git lfs fetch --help`. These commands inspect ordinary Git state or
+print usage. Use `atc status`, `atc diff` and `atc show` for private
 task history, ownership and drafts.
 
 Use `git lfs ls-files` to inspect tracked assets. Running `git lfs track`
@@ -209,9 +224,11 @@ action. Even inspection commands such as `git lfs status` can initialize
 local Git LFS metadata on first use.
 
 A recognized write anywhere in a parsed shell command still triggers a
-denial. For example, `git status && git add .` is denied. Use ATC for
-writes, recovery and delivery. Unknown aliases, dynamic subcommands and
-ambiguous forms may also be denied. The hook makes this decision without
+denial. For example, `git status && git add .` is denied. A shell
+command targeting a disposable directory can also trigger the write
+rule. Use the project's local test fixtures for Git-write exercises.
+Use ATC for writes, recovery and delivery. Unknown aliases, dynamic
+subcommands and ambiguous forms may also be denied. The hook makes this decision without
 executing Git. A read-only Git operation can still refresh Git's stat cache
 or invoke locally configured tools. Keep project-specific restrictions in
 effect. Existing generated hooks pick up this change when the executable

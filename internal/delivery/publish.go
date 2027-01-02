@@ -127,20 +127,38 @@ func (g git) endpoint(remote string) (endpoint, error) {
 
 var scpURL = regexp.MustCompile(`^([a-zA-Z0-9._-]+@)?[a-zA-Z0-9._-]+:[^:/].*$`)
 
-func (g git) remoteTip(remote, branch string) (string, error) {
+func (g git) remoteTip(remote, branch string, preview bool) (string, error) {
 	ref := "refs/heads/" + branch
-	out, err := g.read("ls-remote", "--refs", "--", remote, ref)
+	args := []string{"ls-remote", "--refs", "--", remote, ref}
+	if preview {
+		// Detect known branch conflicts before any LFS upload. Recovery
+		// must still be able to observe the exact ref after such a race.
+		args = append(args, ref+"/*")
+		for i, c := range branch {
+			if c == '/' {
+				args = append(args, ref[:len("refs/heads/")+i])
+			}
+		}
+	}
+	out, err := g.read(args...)
 	if err != nil {
 		return "", fmt.Errorf("inspect remote target: %w", err)
 	}
 	if out == "" {
 		return "", nil
 	}
-	oid, recorded, ok := strings.Cut(out, "\t")
-	if !ok || recorded != ref || !objectID.MatchString(oid) {
-		return "", errors.New("ambiguous response for remote target")
+	var tip string
+	for line := range strings.SplitSeq(out, "\n") {
+		oid, recorded, ok := strings.Cut(line, "\t")
+		if preview && conflictingRef(ref, recorded) {
+			return "", errors.New("remote target conflicts with an existing branch prefix. Choose a different --branch")
+		}
+		if !ok || tip != "" || recorded != ref || !objectID.MatchString(oid) {
+			return "", errors.New("ambiguous response for remote target")
+		}
+		tip = oid
 	}
-	return oid, nil
+	return tip, nil
 }
 
 func (p PublishPlan) hasPrePush() bool {
@@ -209,7 +227,7 @@ func PreviewPublish(e Exported, remote, branch string) (PublishPlan, error) {
 	if err != nil {
 		return p, err
 	}
-	p.Expected, err = g.remoteTip(remote, branch)
+	p.Expected, err = g.remoteTip(remote, branch, true)
 	if err != nil {
 		return p, err
 	}
@@ -260,7 +278,7 @@ func ObservePublication(e Exported, p PublishPlan) (state, tip string, err error
 		p.RemoteWorktreeIdentity != "" && target.worktree != p.RemoteWorktreeIdentity {
 		return "", "", errors.New("remote endpoint changed or became unavailable")
 	}
-	tip, err = g.remoteTip(p.Remote, p.Branch)
+	tip, err = g.remoteTip(p.Remote, p.Branch, false)
 	if err != nil {
 		return "", "", err
 	}
@@ -320,7 +338,7 @@ func PublishChecked(e Exported, remote, branch, approval string, check func() er
 				return err
 			}
 			if !slices.Equal(objects, p.LFS) {
-				return errors.New("Git LFS objects changed since publication approval")
+				return errors.New("approved Git LFS object list changed. Review the export and a fresh publication preview")
 			}
 		}
 		if target, err := g.endpoint(remote); err != nil || target.digest != p.EndpointDigest ||

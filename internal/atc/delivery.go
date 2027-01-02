@@ -44,7 +44,11 @@ func (a *App) lookupExport(id string, task int) (delivery.Exported, int, string,
 	}
 	r, err := a.exportRows(id, task)
 	if err == nil && r.Task == 0 {
-		err = missing("no matching approved export")
+		if task != 0 {
+			err = missing("task %[1]d has no approved export. Review atc export --task %[1]d --preview first", task)
+		} else {
+			err = missing("no matching approved export. For --export use the full top-level export value from a completed local export. Task numbers go with --task")
+		}
 	}
 	return r.Data, r.Task, r.Tip, err
 }
@@ -122,15 +126,39 @@ func latestExportCheck(q query, export, profile string) (Receipt, error) {
 	return scanJobEvidence(q.QueryRow(jobEvidence+`WHERE j.status='finished' AND json_extract(j.input,'$.export')=?
 		AND json_extract(j.input,'$.recipe.profile')=? ORDER BY j.id DESC LIMIT 1`, export, profile))
 }
+func exportCheckCommand(name, id string) string {
+	return fmt.Sprintf("atc check %s --export %s --wait", name, id)
+}
 func (a *App) approvedChecks(s *State, id int, ex delivery.Exported) ([]int64, error) {
 	var ids []int64
 	for _, name := range exportProfiles(s, id) {
 		r, err := latestExportCheck(a.db, ex.PlanID, name)
-		if err != nil && err != sql.ErrNoRows {
+		if err == sql.ErrNoRows {
+			return nil, missing("verify the exact export with %s", exportCheckCommand(name, ex.PlanID))
+		}
+		if err != nil {
 			return nil, err
 		}
-		if r.Input.Selector != "export" || r.Input.Task != id || r.Input.Commit != ex.Commit || r.Input.Tree != ex.Tree || !r.passed() || a.applicable(s, r) != "" {
-			return nil, missing("verify the exact export with atc check %s --export %s --wait", name, ex.PlanID)
+		if r.Input.Selector != "export" || r.Input.Task != id || r.Input.Commit != ex.Commit || r.Input.Tree != ex.Tree {
+			return nil, inconsistent(fmt.Sprintf("request %d disagrees with the approved export", r.Request))
+		}
+		recheck := exportCheckCommand(name, ex.PlanID)
+		if r.Input.Final {
+			recheck += " --final"
+		}
+		if reason := a.applicable(s, r); reason != "" {
+			return nil, missing("export check %s no longer applies. %s. Inspect atc receipt %d before rerunning %s", name, display(reason), r.Request, recheck)
+		}
+		if !r.passed() {
+			outcome := r.Result.Outcome
+			if !r.Result.Valid {
+				outcome += " with unverified inputs"
+			}
+			inspect := fmt.Sprintf("atc receipt %d", r.Request)
+			if r.Result.Log != "" {
+				inspect += fmt.Sprintf(" and atc logs %d", r.Request)
+			}
+			return nil, missing("export check %s %s. Inspect %s before rerunning %s", name, display(outcome), inspect, recheck)
 		}
 		ids = append(ids, r.Job)
 	}
@@ -146,7 +174,7 @@ func (plan deliveryIntent) verify(s *State) error {
 			return conflict("%s", b)
 		}
 		if s.dirty(x) || s.editing(x) {
-			return conflict("release claims and resolve drafts on task %d before delivery", x)
+			return conflict("release claims and resolve drafts on task %[1]d before delivery. Review atc diff --task %[1]d --live and atc explain %[1]d", x)
 		}
 	}
 	return nil
@@ -228,6 +256,12 @@ func (a *App) deliver(o options) (M, error) {
 	if err := o.count(0, 0); err != nil {
 		return nil, err
 	}
+	if o.cmd == "export" && !o.has("task") {
+		return nil, bad("export requires --task ID. Start with atc export --task ID --preview")
+	}
+	if o.cmd == "publish" && o.has("task") == o.has("export") {
+		return nil, bad("publish requires either --task ID for the latest approved export of a task or --export ID for one specific export")
+	}
 	lock, err := a.historyLock()
 	if err != nil {
 		return nil, err
@@ -254,12 +288,12 @@ func (a *App) deliver(o options) (M, error) {
 		if err != nil {
 			return nil, err
 		}
+		if _, err = s.task(id); err != nil {
+			return nil, err
+		}
 	}
 	plan := deliveryIntent{Generation: s.Generation, Index: s.Project.Index}
 	if o.cmd == "publish" {
-		if o.has("task") == o.has("export") {
-			return nil, bad("publish requires --task or --export")
-		}
 		ex, task, tip, e := a.lookupExport(o.get("export"), id)
 		if e != nil {
 			return nil, e
@@ -272,7 +306,7 @@ func (a *App) deliver(o options) (M, error) {
 		return nil, err
 	}
 	if t.Tip == "" {
-		return nil, missing("task %d has no checkpoint", id)
+		return nil, missing("task %[1]d has no checkpoint. Review atc diff --task %[1]d --live and coordinate a checkpoint with its owner", id)
 	}
 	plan.Task = id
 	plan.Tip = t.Tip
@@ -282,7 +316,7 @@ func (a *App) deliver(o options) (M, error) {
 	if o.cmd == "export" {
 		dest := first(o.get("dest"), fmt.Sprintf("%s-atc-%d", a.repo.Root, id))
 		if !filepath.IsAbs(dest) || within(a.dir, dest) {
-			return nil, bad("choose an absolute export path outside private state")
+			return nil, bad("choose a new absolute --dest path outside checkouts, Git stores and private state")
 		}
 		spec := delivery.ExportSpec{Root: a.repo.Root, Store: a.repo.Store, Base: s.Project.Base, Destination: dest, Branch: first(o.get("branch"), fmt.Sprintf("review/atc-%d", id))}
 		for _, x := range s.ancestors(id) {
@@ -307,7 +341,7 @@ func (a *App) deliver(o options) (M, error) {
 	} else {
 		ex := plan.Record.Data
 		if plan.Record.Tip != t.Tip || ex.Base != s.Project.Base {
-			return nil, conflict("task or base changed since export")
+			return nil, conflict("task or base changed since export. Inspect atc review --task %d and preview a new export with unused --dest and --branch values", id)
 		}
 		if plan.Evidence, err = a.approvedChecks(s, id, ex); err != nil {
 			return nil, err
@@ -323,7 +357,7 @@ func (a *App) deliver(o options) (M, error) {
 		return M{"plan": key, "review": plan}, nil
 	}
 	if o.get("apply") != key {
-		return nil, conflict("delivery approval is stale; preview again")
+		return nil, conflict("%s approval does not match. Review --preview again with the same options and use its top-level plan for --apply", o.cmd)
 	}
 	op := first(o.get("request-id"), uuid())
 	if err = a.reserve(o, s, op, plan, nil, plan.verify); err != nil {
@@ -335,12 +369,12 @@ func (a *App) deliver(o options) (M, error) {
 		exported, e := delivery.ExportChecked(plan.Export.ExportSpec, plan.Export.ID, check)
 		if e != nil {
 			if errors.Is(e, delivery.ErrExportUncertain) {
-				return nil, conflict("export needs inspection with atc recover: %v", e)
+				return nil, conflict("inspect the export destination and atc recover --preview before proceeding. %v", e)
 			}
 			return nil, a.discardPreparation(op, conflict("export stopped. %v. Inspect the destination for partial work", e))
 		}
 		fault("export-created")
-		return a.recordExport(op, plan, exported)
+		return a.recordExport(s, op, plan, exported)
 	}
 	if err = a.phase(op, "publishing", plan); err != nil {
 		return nil, pendingOperationError(op, false, err)
@@ -349,7 +383,7 @@ func (a *App) deliver(o options) (M, error) {
 	pub, err := delivery.PublishChecked(plan.Record.Data, plan.Publish.Remote, plan.Publish.Branch, plan.Publish.ID, check)
 	if err != nil {
 		if errors.Is(err, delivery.ErrPublishUncertain) {
-			return nil, conflict("unconfirmed publication; inspect atc recover before any subsequent action: %v", err)
+			return nil, conflict("unconfirmed publication. Inspect the remote and atc recover --preview before proceeding. %v", err)
 		}
 		return nil, a.discardPreparation(op, conflict("publication stopped. %v", err))
 	}
@@ -357,13 +391,22 @@ func (a *App) deliver(o options) (M, error) {
 	m := M{"operation": op, "published": pub}
 	return m, a.finishDelivery(op, id, o.cmd, m, nil)
 }
-func (a *App) recordExport(op string, plan deliveryIntent, ex delivery.Exported) (M, error) {
+func (a *App) recordExport(s *State, op string, plan deliveryIntent, ex delivery.Exported) (M, error) {
 	m := M{"operation": op, "export": ex.PlanID, "candidate": ex, "requires_verification": true}
 	if err := delivery.PinExport(ex, a.repo.Store); err != nil {
 		return m, confirmedDeliveryError("export", op, fmt.Errorf("retained import interrupted: %w", err))
 	}
+	var commands []string
+	for _, name := range exportProfiles(s, plan.Task) {
+		commands = append(commands, exportCheckCommand(name, ex.PlanID))
+	}
+	m["check_commands"] = commands
 	record := &exportRecord{Data: ex, Task: plan.Task, Tip: plan.Tip}
-	return m, a.finishDelivery(op, plan.Task, "export", m, record)
+	err := a.finishDelivery(op, plan.Task, "export", m, record)
+	if err != nil {
+		delete(m, "check_commands")
+	}
+	return m, err
 }
 
 // A task blocker can change after a successful external write. Check the
@@ -444,7 +487,7 @@ func (a *App) recoverDelivery(s *State, o options, action, phase, raw string) (M
 		return M{"retired": s.Pending, "review": review}, nil
 	}
 	if action == "export" {
-		return a.recordExport(s.Pending, it, ex)
+		return a.recordExport(s, s.Pending, it, ex)
 	}
 	m := M{"operation": s.Pending, "observed": it.Publish.Commit, "recovered": true}
 	return m, a.finishDelivery(s.Pending, it.Task, action, m, nil)

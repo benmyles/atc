@@ -94,25 +94,39 @@ func destination(r *gitstore.Repo, path string) (string, error) {
 		filepath.Clean(path) != path {
 		return "", errors.New("supply an absolute clean export destination")
 	}
+	if strings.EqualFold(filepath.Base(path), ".git") {
+		return "", errors.New("choose a --dest outside Git metadata. The name .git is reserved")
+	}
 	for _, root := range []string{r.Root, r.GitDir, r.CommonDir, r.Store} {
 		if rel, err := filepath.Rel(root, path); err != nil || filepath.IsLocal(rel) {
 			return "", errors.New("choose a separate export destination outside the checkout and Git stores")
 		}
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-		return "", errors.New("export destination must not already exist")
+		return "", errors.New("export destination exists or is inaccessible. Preserve existing work and choose a new --dest path")
 	}
 	parent := filepath.Dir(path)
+	key, err := directoryKey(parent)
+	if err != nil {
+		return "", errors.New("choose a new --dest path whose parent directory exists and has no symlink aliases")
+	}
 	for dir := parent; ; dir = filepath.Dir(dir) {
 		if _, err := os.Lstat(filepath.Join(dir, ".git")); !errors.Is(err, os.ErrNotExist) ||
 			strings.EqualFold(filepath.Base(dir), ".git") {
 			return "", errors.New("cannot nest an export in another checkout")
 		}
+		// Bare repositories and separate Git directories have no .git
+		// entry. Ask Git to identify a possible store by its directory.
+		if _, err := os.Lstat(filepath.Join(dir, "HEAD")); err == nil {
+			if _, err := git(r.Root).read("rev-parse", "--resolve-git-dir", dir); err == nil {
+				return "", errors.New("choose a --dest outside Git stores")
+			}
+		}
 		if dir == filepath.Dir(dir) {
 			break
 		}
 	}
-	return directoryKey(parent)
+	return key, nil
 }
 
 func liveProject(root, identity, base, headRef string) (*gitstore.Repo, error) {
@@ -145,23 +159,45 @@ func (p ExportPlan) checkBase() error {
 	return git(r.Root).unchanged(p.Policy)
 }
 
-func (g git) unusedBranch(branch string) error {
+func conflictingRef(ref, other string) bool {
+	return strings.HasPrefix(other, ref+"/") || strings.HasPrefix(ref, other+"/")
+}
+
+func (g git) unusedTarget(branch, dest string) error {
 	// --exists also detects a dangling symbolic ref. A missing target is no
 	// reason to write through an alias to another branch.
 	ref := "refs/heads/" + branch
 	_, err := g.read("show-ref", "--exists", ref)
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
-		return errors.New("review branch already exists or is not accessible")
+		return errors.New("review branch exists or is inaccessible. Choose an unused --branch")
 	}
-	// An unborn branch has no ref, but creating it would also change
-	// the HEAD of the worktree that has already checked it out.
+	// An absent exact name can still conflict with a parent or child
+	// branch, including packed refs that have no corresponding loose file.
+	first, _, _ := strings.Cut(branch, "/")
+	refs, err := g.read("for-each-ref", "--format=%(refname)", "refs/heads/"+first)
+	if err != nil {
+		return err
+	}
+	for other := range strings.SplitSeq(refs, "\n") {
+		if ref == other || conflictingRef(ref, other) {
+			return errors.New("review branch conflicts with an existing branch prefix. Choose a different --branch")
+		}
+	}
+	// An unborn branch has no ref. Protect both its HEAD and the
+	// ability to create its first commit. A missing worktree can
+	// also still have a registered path, even when detached.
 	worktrees, err := g.read("worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return err
 	}
-	if slices.Contains(strings.Split(worktrees, "\x00"), "branch "+ref) {
-		return errors.New("review branch is already checked out in a worktree")
+	for field := range strings.SplitSeq(worktrees, "\x00") {
+		if dest != "" && field == "worktree "+dest {
+			return errors.New("export destination is already registered as a worktree. Preserve it and choose a new --dest")
+		}
+		if other, ok := strings.CutPrefix(field, "branch "); ok && (ref == other || conflictingRef(ref, other)) {
+			return errors.New("review branch conflicts with a branch checked out in a worktree. Choose a different --branch")
+		}
 	}
 	return nil
 }
@@ -170,7 +206,7 @@ func (p ExportPlan) checkDestination(r *gitstore.Repo) error {
 	if err := p.checkBase(); err != nil {
 		return err
 	}
-	if err := git(p.Root).unusedBranch(p.Branch); err != nil {
+	if err := git(p.Root).unusedTarget(p.Branch, p.Destination); err != nil {
 		return err
 	}
 	key, err := destination(r, p.Destination)
@@ -208,7 +244,7 @@ func PreviewExport(spec ExportSpec) (ExportPlan, error) {
 	if err := g.branch(p.Branch); err != nil {
 		return p, err
 	}
-	if err := g.unusedBranch(p.Branch); err != nil {
+	if err := g.unusedTarget(p.Branch, p.Destination); err != nil {
 		return p, err
 	}
 	p.HeadRef, err = g.head()
@@ -383,11 +419,6 @@ func (p ExportPlan) stage(private, work *gitstore.Repo, parent string, step Step
 	if tree != change.Tree {
 		return errors.New("reconstructed Git tree differs from the approved task")
 	}
-	// A prior hook may have removed an object. Stop before the ordinary
-	// smudge filter can turn a local export into a remote download.
-	if err := verifyOrdinaryMedia(work, changedMedia); err != nil {
-		return err
-	}
 	g := git(work.Root)
 	// A previous commit hook can change a linked-only configuration.
 	if err := g.unchanged(p.Policy); err != nil {
@@ -398,6 +429,11 @@ func (p ExportPlan) stage(private, work *gitstore.Repo, parent string, step Step
 	}
 	if index, err := g.read("write-tree"); err != nil || index != tree {
 		return errors.New("staged tree differs from the approved task")
+	}
+	// read-tree skips network smudging. Check the ordinary cache before
+	// later Git commands can clean an expanded file back into that cache.
+	if err := verifyOrdinaryMedia(work, changedMedia); err != nil {
+		return err
 	}
 	if err = hydrate(private, work, step.Tip, objects); err != nil {
 		return err
@@ -611,15 +647,16 @@ func ExportChecked(spec ExportSpec, approval string, check func() error) (Export
 	if head, err := work.Head(); err != nil || head != p.Base {
 		return e, errors.New("review worktree did not start at the approved base")
 	}
-	if err := p.checkoutBase(g); err != nil {
+	if err := p.checkoutBase(r, work, baseMedia); err != nil {
 		return e, err
 	}
-	if err := hydrate(r, work, p.Base, baseMedia); err != nil {
-		return e, err
-	}
-	// With skip-smudge Git cached the pointer's stat data during checkout.
-	// Refresh only the new linked index before asking read-tree to switch.
+	// Git cached pointer stat data during checkout. Check the ordinary
+	// media after post-checkout, before refreshing the linked index can
+	// silently replace a removed object through the clean filter.
 	if len(p.LFS) > 0 {
+		if err := verifyOrdinaryMedia(work, slices.Collect(maps.Values(baseMedia))); err != nil {
+			return e, err
+		}
 		if _, err = g.read("update-index", "--refresh"); err != nil {
 			return e, fmt.Errorf("refresh Git LFS checkout: %w", err)
 		}
@@ -654,7 +691,7 @@ func ExportChecked(spec ExportSpec, approval string, check func() error) (Export
 	if err := g.unchanged(p.Policy); err != nil {
 		return e, err
 	}
-	if err := g.unusedBranch(p.Branch); err != nil {
+	if err := g.unusedTarget(p.Branch, ""); err != nil {
 		return e, err
 	}
 	if err := p.attach(g, e); err != nil {
@@ -663,7 +700,8 @@ func ExportChecked(spec ExportSpec, approval string, check func() error) (Export
 	return e, nil
 }
 
-func (p ExportPlan) checkoutBase(g git) error {
+func (p ExportPlan) checkoutBase(private, work *gitstore.Repo, media map[string]gitstore.LFSObject) error {
+	g := git(work.Root)
 	// A gitdir-specific include can change the filter commands or hooks
 	// selected only inside the new worktree. Check its configuration before
 	// checkout can invoke them. Relative hooks are populated by checkout.
@@ -679,6 +717,9 @@ func (p ExportPlan) checkoutBase(g git) error {
 	}
 	if _, err := g.read("read-tree", "-m", "-u", p.Base); err != nil {
 		return fmt.Errorf("check out the approved base: %w", err)
+	}
+	if err := hydrate(private, work, p.Base, media); err != nil {
+		return err
 	}
 	if err := g.unchanged(p.Policy); err != nil {
 		return err

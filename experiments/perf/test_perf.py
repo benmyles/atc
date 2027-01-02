@@ -43,6 +43,23 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 comparable(broken, 13)
 
+    def test_queue_views_check_request_ids(self):
+        jobs = [dict(id=i) for i in range(13, 1, -1)]
+        old = dict(ok=True, version=1, jobs=jobs, workspace=[dict(job=13)],
+                   tasks=[dict(evidence=[dict(job=12)])])
+        new = dict(old, jobs=[dict(j, receipt_request=j["id"]) for j in jobs],
+                   workspace=[dict(job=13, request=13)],
+                   tasks=[dict(evidence=[dict(job=12, request=12)])])
+        self.assertEqual(comparable(new, 13), old)
+        for row, field in ((new["jobs"][0], "receipt_request"),
+                           (new["workspace"][0], "request"),
+                           (new["tasks"][0]["evidence"][0], "request")):
+            saved = row[field]
+            row[field] = 2
+            with self.assertRaises(RuntimeError):
+                comparable(new, 13)
+            row[field] = saved
+
     def test_wait_comparison_preserves_slow_pairs_and_order(self):
         rows = [dict(pair=i // 2, arm=arm, ms=total, return_ms=total - 10, cpu_ms=3)
                 for i, (arm, total) in enumerate([

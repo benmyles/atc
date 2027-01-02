@@ -160,7 +160,10 @@ func Decode(r io.Reader, host string) (Event, error) {
 			if p.Tool == "run_command" {
 				command = p.Args.CommandLine
 			}
-			label, git, replace := inspectShell(command, p.Tool == "PowerShell")
+			label, git, replace, err := inspectShell(command, p.Tool == "PowerShell")
+			if err != nil {
+				return e, err
+			}
 			if git {
 				e.Kind = "direct-git"
 			} else if label != "" {

@@ -678,3 +678,26 @@ calls measured median times of 12.07 ms before the change and 20.02 ms
 after it with a 14,204,016-byte helper. Without the helper the medians
 were 12.00 ms and 11.93 ms. Repeated lookups in one process can reuse the
 existing tool identity cache.
+
+### Request IDs in 0.2.6
+
+The [history fixture](../experiments/perf/history_views.py) compares the
+same JSON fields across releases and checks the added request IDs. With
+one request per job, its ID must match the corresponding job ID in this
+fixture. The shared-job regressions exercise distinct IDs and cancellations.
+The table shows median / p95 milliseconds over 90 alternating pairs per
+command on this host. Other local tests ran concurrently.
+
+| Jobs | Command | 0.2.5 | 0.2.6 development build |
+|---:|---|---:|---:|
+| 50 | `jobs --limit 12` | 4.36 / 5.01 | 4.46 / 5.19 |
+| 50 | `status --mine` | 29.62 / 31.90 | 30.27 / 31.88 |
+| 50 | `next --mine` | 30.42 / 32.02 | 30.41 / 31.99 |
+| 25,000 | `jobs --limit 12` | 4.37 / 5.03 | 4.62 / 5.07 |
+| 25,000 | `status --mine` | 31.96 / 33.92 | 32.30 / 33.67 |
+| 25,000 | `next --mine` | 31.89 / 33.63 | 31.91 / 34.17 |
+
+Each history has two actual checks and synthetic finished jobs for the
+remaining rows. The largest observed change in median time was 0.66 ms.
+These timings include CLI startup and JSON output. They do not isolate
+the cost of any one change or predict latency with many active requests.

@@ -291,7 +291,7 @@ func TestLFSConfigCheckedForHistoricalHookUploads(t *testing.T) {
 }
 
 func TestLFSExportChecksOrdinaryMedia(t *testing.T) {
-	for _, phase := range []string{"before checkout", "post-checkout", "post-commit", "reference-transaction", "recovery"} {
+	for _, phase := range []string{"before checkout", "post-checkout", "post-checkout-base", "post-commit", "reference-transaction", "recovery"} {
 		t.Run(phase, func(t *testing.T) {
 			p := lfsProject(t)
 			remote := p.remote("origin")
@@ -311,6 +311,8 @@ func TestLFSExportChecksOrdinaryMedia(t *testing.T) {
 			switch phase {
 			case "reference-transaction":
 				p.hook(phase, fmt.Sprintf("if test \"$1\" = committed && grep -q 'refs/heads/review/auth'; then rm -f '%s'; fi", name))
+			case "post-checkout-base":
+				p.hook("post-checkout", fmt.Sprintf("rm -f '%s'", name))
 			case "post-checkout", "post-commit":
 				p.hook(phase, fmt.Sprintf("rm -f '%s'", name))
 			}

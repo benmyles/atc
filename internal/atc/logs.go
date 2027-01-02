@@ -72,11 +72,13 @@ func (a *App) logs(id int64, o options) (M, error) {
 	var status string
 	var job int64
 	var attempt int
+	var r Request
 	var truncated, withdrawn, executing bool
 	// A valid job path alone cannot establish which request it belongs
 	// to. Read the receipt and attempt from the same read-only snapshot.
 	err = a.tx(func(tx *sql.Tx) error {
-		r, e := scanRequest(tx.QueryRow(requestRecords+" WHERE r.id=?", id))
+		var e error
+		r, e = scanRequest(tx.QueryRow(requestRecords+" WHERE r.id=?", id))
 		if e != nil {
 			return e
 		}
@@ -86,23 +88,23 @@ func (a *App) logs(id int64, o options) (M, error) {
 			FROM jobs WHERE id=?`, job).Scan(&attempt, &path, &status, &recorded, &truncated, &executing)
 	})
 	if err == sql.ErrNoRows {
-		return nil, bad("unknown request %d", id)
+		return nil, a.unknownRequest(id)
 	}
 	if err != nil {
 		return nil, err
 	}
 	canceledLog := func() error {
-		return missing("request %d was canceled. No log is available for job %d. Inspect atc receipt %d", id, job, id)
+		return missing("request %d was canceled. No log is available for job %d. Inspect atc --as %s receipt %d", id, job, a.worker, id)
 	}
 	noLog := !path.Valid || !executing && recorded.String == ""
 	if withdrawn && (status == "queued" || noLog) {
 		return nil, canceledLog()
 	}
-	if status == "queued" {
-		return nil, missing("request %d is queued. Use atc wait %d to follow the check", id, id)
+	if status == "queued" || status == "running" && noLog {
+		return nil, a.pendingRequest(r)
 	}
 	if noLog {
-		return nil, missing("no log recorded for request %d. Inspect atc receipt %d", id, id)
+		return nil, missing("no log recorded for request %d. Inspect atc --as %s receipt %d", id, a.worker, id)
 	}
 	if attempt <= 0 || path.String != a.jobLog(job, attempt) || recorded.Valid && recorded.String != path.String {
 		return nil, inconsistent(fmt.Sprintf("log record disagrees with verification job %d attempt %d", job, attempt))
@@ -110,6 +112,9 @@ func (a *App) logs(id int64, o options) (M, error) {
 	if err = private(path.String, false); err != nil {
 		if withdrawn && errors.Is(err, os.ErrNotExist) {
 			return nil, canceledLog()
+		}
+		if status == "running" && errors.Is(err, os.ErrNotExist) {
+			return nil, a.pendingRequest(r)
 		}
 		return nil, missing("log unavailable: %v", err)
 	}
@@ -135,13 +140,19 @@ func (a *App) logs(id int64, o options) (M, error) {
 	var notice string
 	if withdrawn {
 		notice = fmt.Sprintf("Request %d was canceled. Showing the execution log for job %d.\n", id, job)
+	} else if size == 0 {
+		if status == "running" {
+			notice = fmt.Sprintf("Request %d has no output yet. Follow it with atc --as %s wait %d\n", id, a.worker, id)
+		} else {
+			notice = fmt.Sprintf("Request %d has an empty log. Inspect the result with atc --as %s receipt %d\n", id, a.worker, id)
+		}
 	}
 	if truncated {
 		notice += "Log truncated during capture at runner.log_bytes.\n"
 	}
 	if offset+n < size {
 		m["next_offset"] = offset + n
-		notice += fmt.Sprintf("More output available. Continue with atc logs %d --offset %d\n", id, offset+n)
+		notice += fmt.Sprintf("More output available. Continue with atc --as %s logs %d --offset %d --limit %d\n", a.worker, id, offset+n, limit)
 	}
 	if !a.json {
 		if _, err = io.CopyN(os.Stdout, page, n); err != nil {

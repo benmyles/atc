@@ -54,6 +54,20 @@ func (r *Repo) attributeVersion(path string) (string, error) {
 // During a partial exchange an ancestor rule may itself be changing.
 // Defer those paths until the entire group has been installed.
 func (r *Repo) CheckRestoreTracking(files map[string]Captured, installed bool) error {
+	return r.checkTracking(files, installed, r.Root, "")
+}
+
+// CheckCheckpointTracking compares captures to a retained tree before
+// admitting a checkpoint. A live rule can remove LFS tracking just as it
+// can add it. Selected rule changes are validated on the proposed trees.
+func (r *Repo) CheckCheckpointTracking(rev string, files map[string]Captured) error {
+	if err := r.validateOID(rev); err != nil {
+		return err
+	}
+	return r.checkTracking(files, false, r.Store, rev)
+}
+
+func (r *Repo) checkTracking(files map[string]Captured, installed bool, dir, rev string) error {
 	empty, err := blobID(r.Format, nil)
 	if err != nil {
 		return err
@@ -77,12 +91,15 @@ selectPaths:
 		paths = append(paths, path)
 	}
 	slices.Sort(paths)
-	tracked, err := attributes(r.Root, "", paths, true)
+	tracked, err := attributes(dir, rev, paths, true)
 	if err != nil {
 		return err
 	}
 	for _, path := range paths {
 		if tracked[path] != (files[path].LFS != nil) {
+			if rev != "" {
+				return trackingMismatch(path)
+			}
 			return fmt.Errorf("live Git LFS tracking disagrees with the restore target at %q. Inspect .gitattributes", path)
 		}
 	}

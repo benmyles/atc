@@ -84,6 +84,9 @@ func (j *job) outputStamp(s Step) (string, error) {
 	for _, out := range s.Outputs {
 		full := filepath.Join(j.repo, out)
 		if real, err := filepath.EvalSymlinks(full); err != nil || real != full {
+			if errors.Is(err, os.ErrNotExist) && s.Cwd != "" && s.Cwd != "." {
+				return "", fmt.Errorf("missing output %q. The command runs in %q, but outputs are relative to the project root", out, s.Cwd)
+			}
 			return "", fmt.Errorf("missing or symlinked output %q", out)
 		}
 		err := fs.WalkDir(root.FS(), out, func(name string, d fs.DirEntry, err error) error {

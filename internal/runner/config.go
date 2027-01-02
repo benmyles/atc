@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -153,10 +154,30 @@ func Load(root string) (Config, error) {
 		if gitstore.IsLiveLFSPointer(abs, "atc.toml", data) {
 			return Config{}, ErrPolicyPointer
 		}
+		for _, key := range md.Keys() {
+			profile := len(key) == 2 && key[0] == "quick" || len(key) == 3 && (key[0] == "checks" || key[0] == "prepare")
+			if profile && key[len(key)-1] == "command" && md.Type(key...) == "String" {
+				return Config{}, fmt.Errorf("invalid atc.toml: %s must be an argument array like [\"program\", \"arg\"]", key)
+			}
+		}
 		return Config{}, fmt.Errorf("invalid atc.toml: %w", err)
 	}
 	if keys := md.Undecoded(); len(keys) != 0 {
 		return Config{}, fmt.Errorf("unknown atc.toml settings: %v", keys)
+	}
+	// TOML keys are case-sensitive, but the decoder matches struct fields
+	// with EqualFold. Two spellings of command can otherwise compete in
+	// map iteration order under the same approved digest. Profile names
+	// are map keys and retain their exact case.
+	for _, key := range md.Keys() {
+		for i, part := range key {
+			if i == 1 && (key[0] == "checks" || key[0] == "prepare") {
+				continue
+			}
+			if !settingName.MatchString(part) {
+				return Config{}, fmt.Errorf("invalid atc.toml key %s. Use lowercase setting names such as %q", key, strings.ToLower(part))
+			}
+		}
 	}
 	cfg.Digest = fmt.Sprintf("%x", sha256.Sum256(data))
 	if cfg.Lease < 1 || cfg.Lease > 86400 {
@@ -193,6 +214,7 @@ func Load(root string) (Config, error) {
 }
 
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+var settingName = regexp.MustCompile(`^[a-z0-9_]+$`)
 
 // ValidProfileName is shared by configuration and task requirements.
 func ValidProfileName(name string) bool { return validName.MatchString(name) }
@@ -200,8 +222,13 @@ func ValidProfileName(name string) bool { return validName.MatchString(name) }
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func (l Limits) validate() error {
-	if l.CPU < 0 || l.CPU > 1024 || l.MemoryMB < 0 || l.MemoryMB > 1<<30 || l.LogBytes < 0 || l.LogBytes > MaxLogBytes {
-		return errors.New("invalid runner CPU, memory or log limit")
+	switch {
+	case l.CPU < 0 || l.CPU > 1024:
+		return errors.New("runner.cpu must be 0..1024")
+	case l.MemoryMB < 0 || l.MemoryMB > 1<<30:
+		return errors.New("runner.memory_mb must be 0..1073741824")
+	case l.LogBytes < 0 || l.LogBytes > MaxLogBytes:
+		return fmt.Errorf("runner.log_bytes must be 0..%d", MaxLogBytes)
 	}
 	for _, tool := range l.Tools {
 		if tool == "" || strings.ContainsRune(tool, 0) || strings.Contains(tool, "/") && !filepath.IsAbs(tool) {
@@ -257,10 +284,13 @@ func (p Profile) validate(kind string) error {
 	if kind == "quick" && len(p.Inputs) > 0 {
 		return errors.New("quick checks cannot declare verification inputs")
 	}
-	for _, paths := range [][]string{p.Inputs, p.Outputs, p.Caches} {
-		for _, name := range paths {
+	for _, field := range []struct {
+		key   string
+		paths []string
+	}{{"inputs", p.Inputs}, {"outputs", p.Outputs}, {"caches", p.Caches}} {
+		for _, name := range field.paths {
 			if !localPath(name) || strings.ContainsAny(name, "*?[") {
-				return fmt.Errorf("expected literal project-relative path, got %q", name)
+				return fmt.Errorf("invalid %s path %q. Use literal paths relative to the project root even when cwd is set. Omit ./, trailing slashes and globs", field.key, name)
 			}
 		}
 	}
@@ -298,13 +328,33 @@ func (c Config) steps(p Profile) ([]Step, error) {
 	return steps, nil
 }
 
+// CheckNames lists the pinned profiles, independently of live feedback.
+func (c Config) CheckNames() []string {
+	names := make([]string, 0, len(c.Checks))
+	for name := range c.Checks {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
 func (c Config) Recipe(name string) (Recipe, error) {
 	p, ok := c.Checks[name]
 	if !ok {
-		if name == "quick" && len(c.Quick.Command) != 0 {
-			return Recipe{}, errors.New("atc quick runs [quick] on live files. For a pinned check, choose a [checks.NAME] profile listed by atc doctor")
+		hint := ""
+		if (name == "quick" || len(c.Checks) == 0) && len(c.Quick.Command) != 0 {
+			hint = " atc quick runs [quick] on live files."
 		}
-		return Recipe{}, fmt.Errorf("unknown check %q in atc.toml", name)
+		names := c.CheckNames()
+		if len(names) == 0 {
+			return Recipe{}, fmt.Errorf("unknown check %q.%s For pinned checks, define [checks.NAME] in atc.toml and review the policy with atc doctor", name, hint)
+		}
+		more := ""
+		if len(names) > 8 {
+			more = ". See atc doctor for the full list"
+			names = names[:8]
+		}
+		return Recipe{}, fmt.Errorf("unknown check %q in atc.toml.%s Choose a pinned [checks.NAME] profile from %s%s", name, hint, strings.Join(names, ", "), more)
 	}
 	steps, err := c.steps(p)
 	if err != nil {

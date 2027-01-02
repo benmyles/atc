@@ -140,6 +140,15 @@ func environmentID(env map[string]string) string {
 	return digest(env)
 }
 
+// A filename may contain spaces. Suggest splitting a command line only
+// after lookup of the exact program name has failed.
+func commandLookupError(program string, err error) error {
+	if strings.ContainsAny(program, " \t\n") {
+		return fmt.Errorf("%w. For a command with arguments, put each in a separate array element in atc.toml", err)
+	}
+	return err
+}
+
 func executable(name, path, root string) (string, error) {
 	candidates := []string{name}
 	if !filepath.IsAbs(name) {
@@ -168,7 +177,10 @@ func executable(name, path, root string) (string, error) {
 		}
 		return candidate, nil
 	}
-	return "", fmt.Errorf("executable %q unavailable in verification PATH", name)
+	if filepath.IsAbs(name) {
+		return "", commandLookupError(name, fmt.Errorf("executable %q unavailable for verification. Check the path and execute permissions", name))
+	}
+	return "", commandLookupError(name, fmt.Errorf("executable %q unavailable in verification PATH. Check execute permissions and use an absolute PATH directory outside the live checkout", name))
 }
 
 func version(fi os.FileInfo) string {

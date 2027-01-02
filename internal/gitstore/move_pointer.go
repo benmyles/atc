@@ -3,7 +3,6 @@ package gitstore
 import (
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
 )
 
@@ -23,18 +22,14 @@ func (r *Repo) PointerMoveOID(o LFSObject) (string, error) {
 	}
 	err = r.WriteLFS(o, h)
 	if errors.Is(err, os.ErrNotExist) {
-		root, e := r.LFSStorage()
-		if e != nil {
-			return "", e
+		h, err = objectHash(r.Format, "blob", o.Size)
+		if err != nil {
+			return "", err
 		}
-		h, e = objectHash(r.Format, "blob", o.Size)
-		if e != nil {
-			return "", e
-		}
-		err = o.WriteTo(root, h)
+		err = r.streamOrdinaryPayload(o, h)
 	}
 	if err != nil {
-		return "", fmt.Errorf("Git LFS object %s unavailable. Fetch or restore it before checkpointing: %w", o.OID, err)
+		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

@@ -89,7 +89,16 @@ func (s *State) branchChanges(anchors []int) ([]branchChange, error) {
 	}
 	for _, anchor := range anchors {
 		if !moved[anchor] {
-			return nil, conflict("task %d has no outdated checkpointed descendants", anchor)
+			// A child with no checkpoint can still follow an old parent.
+			// Only a separately reviewed dependency can advance that edge.
+			for _, id := range s.taskIDs() {
+				t := s.Tasks[id]
+				if t.Tip == "" && origin[t.Parent] == anchor && t.ParentTip != s.Tasks[t.Parent].Tip &&
+					s.directBlocker(t) == "" && s.blocker(s.Tasks[t.Parent]) == "" {
+					return nil, conflict("task %d has no outdated checkpointed descendants. Task %d has no checkpoint yet. Review atc depends %d %d --preview to update its parent", anchor, id, id, t.Parent)
+				}
+			}
+			return nil, conflict("task %d has no outdated checkpointed descendants. Use atc explain %d to inspect the task and its parent", anchor, anchor)
 		}
 	}
 	return changes, nil

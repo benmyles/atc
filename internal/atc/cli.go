@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const Version = "0.2.5"
+const Version = "0.2.6"
 const (
 	assertion    = 1
 	usage        = 2
@@ -86,7 +86,13 @@ func (o options) get(k string) string {
 	}
 	return ""
 }
-func (o options) num(k string) (int, error) { return number(o.get(k)) }
+func (o options) num(k string) (int, error) {
+	n, err := number(o.get(k))
+	if err != nil && (k == "task" || k == "stack") {
+		return 0, o.valueError(k)
+	}
+	return n, err
+}
 func number(s string) (int, error) {
 	n, err := strconv.Atoi(s)
 	if err != nil || n < 1 {
@@ -96,7 +102,7 @@ func number(s string) (int, error) {
 }
 func (o options) count(min, max int) error {
 	if len(o.pos) < min || max >= 0 && len(o.pos) > max {
-		return bad("unexpected arguments for %s; see atc help", o.cmd)
+		return o.syntax("unexpected arguments for %s", o.cmd)
 	}
 	return nil
 }
@@ -104,11 +110,15 @@ func (o options) one() (int, error) {
 	if err := o.count(1, 1); err != nil {
 		return 0, err
 	}
-	return number(o.pos[0])
+	n, err := number(o.pos[0])
+	if err != nil {
+		return 0, o.syntax("expected a positive numeric ID")
+	}
+	return n, nil
 }
 func (o options) approval() error {
 	if o.has("preview") == o.has("apply") {
-		return bad("choose --preview or --apply PLAN")
+		return o.syntax("choose --preview or --apply PLAN")
 	}
 	return nil
 }
@@ -184,29 +194,32 @@ func parse(args []string) (options, error) {
 		}
 		if strings.HasPrefix(token, "-") {
 			if !strings.HasPrefix(token, "--") {
-				return o, bad("unknown option %s; use -- before a filename beginning with '-'", token)
+				return o, o.syntax("unknown option %s. Use -- before a filename beginning with '-'", display(token))
 			}
 			k, v, has := strings.Cut(token[2:], "=")
 			take, ok := valueFlags[k]
 			if !ok {
-				return o, bad("unknown option --%s", k)
+				return o, o.syntax("unknown option --%s", display(k))
 			}
 			if take {
 				if !has {
 					i++
-					if i == len(args) || strings.HasPrefix(args[i], "--") || args[i] == "-m" {
-						return o, bad("--%s needs a value. Use --%s=VALUE for a literal flag", k, k)
+					// A bare -preview after -m must not become the message
+					// authorizing a checkpoint. Use --message=... for literals.
+					if i == len(args) || strings.HasPrefix(args[i], "--") || args[i] == "-m" ||
+						k == "message" && strings.HasPrefix(args[i], "-") {
+						return o, o.valueError(k)
 					}
 					v = args[i]
 				}
 				if v == "" || !utf8.ValidString(v) {
-					return o, bad("--%s needs a nonempty UTF-8 value", k)
+					return o, o.valueError(k)
 				}
 			} else if has {
-				return o, bad("--%s takes no value", k)
+				return o, o.syntax("--%s takes no value", k)
 			}
 			if o.has(k) && !slices.Contains([]string{"path", "check", "needs", "collaborator", "resource"}, k) {
-				return o, bad("repeated --%s", k)
+				return o, o.syntax("repeated --%s", k)
 			}
 			o.flags[k] = append(o.flags[k], v)
 		} else if o.cmd == "" {
@@ -223,12 +236,12 @@ func parse(args []string) (options, error) {
 	}
 	allowed, ok := flags[o.cmd]
 	if !ok {
-		return o, bad("unknown command %q; see atc help", o.cmd)
+		return o, bad("unknown command %q. See atc help", o.cmd)
 	}
 	words := strings.Fields(strings.ReplaceAll(allowed, "=", "") + " as json session")
 	for k := range o.flags {
 		if !slices.Contains(words, k) {
-			return o, bad("unexpected --%s for %s", k, o.cmd)
+			return o, o.syntax("unexpected --%s for %s", k, o.cmd)
 		}
 	}
 	for _, k := range []string{"as", "session", "request-id"} {
@@ -249,7 +262,7 @@ func parse(args []string) (options, error) {
 	}
 	if o.has("apply") {
 		if o.has("preview") {
-			return o, bad("choose --preview or --apply PLAN")
+			return o, o.syntax("choose --preview or --apply PLAN")
 		}
 		plan, err := reviewedPlan(o.get("apply"))
 		if err != nil {
@@ -527,25 +540,26 @@ Use atc help COMMAND or atc COMMAND --help for examples.
 Use atc help setup, atc help worker or atc help lead for the bundled guides.
 
 Setup        doctor | init [--trust] | trust --digest HASH | upgrade | clean
-Lead         task add NAME [--owner W] [--goal TEXT] [--acceptance TEXT]
+Lead         task add NAME [--owner W] [--goal TEXT] [--acceptance TEXT] [--question TEXT]
                [--collaborator W] [--path FILE_OR_DIR] [--check PROFILE] [--needs TASK]
              task list | task assign ID --to W | task note ID TEXT [--to W]
              task ask ID TEXT (blocks work) | task answer ID TEXT (unblocks)
              status [--watch] [--mine] | board [--once] | next [--mine] | explain ID
-Worker       start TASK [--new] | read FILE | claim [--review] FILE... [--resource NAME]
+Worker       start TASK [--new] [--client NAME] | read FILE | done
+             claim [--review] [--generation N] [FILE...] [--resource NAME]
              renew [FILE...] [--resource NAME] [--generation N] | quick [--resource NAME]
              release [FILE...] [--resource NAME] [--generation N] | stop
-             handoff TASK --to W --note TEXT | done | inbox [--after SEQ] [--limit N] | inbox --ack SEQ
+             handoff TASK --to W [--note TEXT] | inbox [--after SEQ] [--limit N] | inbox --ack SEQ
 Inspect      diff [--mine | --task ID [--live]] [--stat] [FILE...]
              history [--task ID] [--before TASK.N] [--limit N]
              show TASK.N [--stat] | review [--task ID]
-             events [--after SEQ] [--watch]
+             events [--after SEQ] [--limit N] [--watch]
 History      checkpoint [FILE...] --preview
              checkpoint [FILE...] -m MESSAGE [--apply PLAN] [--request-id ID]
              depends UPPER LOWER [--via LOWER.N] | restack PARENT...
              restore TASK.N | reconcile | recover
-Evidence     check PROFILE (--task ID | --workspace | --each | --stack ID |
-               --checkpoint TASK.N | --export ID) [--wait] [--final]
+Evidence     check PROFILE [--task ID | --workspace | --each | --stack ID |
+               --checkpoint TASK.N | --export ID] [--wait] [--final]
              jobs [--after JOB] [--limit N] | wait REQUEST | cancel REQUEST
              receipt REQUEST | logs REQUEST [--offset N] [--limit N] | run
 Delivery     export --task ID [--dest PATH] [--branch NAME]
@@ -554,7 +568,9 @@ User         install | uninstall [--keep-binary]
 Project      hooks HOST | add [HOST] | remove [HOST] | launch HOST -- ARGS
              HOST is codex, claude, droid or agy. Add and remove default to all.
 
-Claim before editing. Use diff --mine to review your live edits.
+Read one file per call. Claim exact files together before editing.
+Put -- after all options and before filenames starting with a dash.
+Use diff --mine to review live edits. Use done without an ID for the active task.
 Checkpoint releases the included claims. Use status --mine to see what remains.
 Use --preview then --apply PLAN or --apply @FILE for reviewed operations.
 Use --final only on a workspace or export check.

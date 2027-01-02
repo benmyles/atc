@@ -42,7 +42,7 @@ A worker should need to know its task, which files it can safely edit and how to
 
 Git implements object storage, trees, history, three-way merging and transport. ATC decides which edits belong together, who owns them and what evidence is current. SQLite records **which revisions count**. Source bytes live in Git and the working directory. The project's package managers install dependencies.
 
-Workers use ATC for every version-control action, including inspection, history and recovery. The standard worker skill never asks them to stage files, change branches, rebase or push. Client adapters can refuse direct repository mutations where supported. This workflow convention does not prevent an unrestricted shell under the same user from running Git. An installation requiring hard enforcement needs isolated clients with no direct metadata write access and a separate trusted ATC process.
+Workers use ATC for coordination, private history, changes and recovery. Client hooks allow common read-only Git commands for inspecting the ordinary checkout. Use ATC to inspect private checkpoints and drafts. The standard worker skill never asks them to stage files, change branches, rebase or push. Client adapters can refuse direct repository mutations where supported. This workflow convention does not prevent an unrestricted shell under the same user from running Git. An installation requiring hard enforcement needs isolated clients with no direct metadata write access and a separate trusted ATC process.
 
 | Question | Unit | Meaning |
 |---|---|---|
@@ -71,7 +71,7 @@ For one inseparable change, assign collaborators to one task with disjoint claim
 
 `atc next` shows ready tasks, the first blocker for each waiting task, and the smallest action that could unblock someone. Favor tasks that unblock several others, then waiting time. Expected paths warn about contention without reserving every file in advance. The lead chooses assignments.
 
-At handoff, include the goal, last checkpoint, outstanding drafts, a brief worker note, the last relevant failure and current blockers. The next worker reads the files again before editing. When a lower task changes, mark dependent work as based on an older revision. Offer a reviewed restack and recheck the affected tips. Retain current results for unrelated branches.
+At handoff, include the goal, last checkpoint, outstanding drafts, a brief worker note, the last relevant failure and current blockers. The next worker reads each path separately and reclaims the reviewed group together before editing. Display checkout-relative file names and explain how they resolve when the worker starts in a subdirectory. When a lower task changes, mark dependent work as based on an older revision. Offer a reviewed restack and recheck the affected tips. Retain current results for unrelated branches.
 
 Start with a lead and existing client sessions. An editor hook, terminal agent or human at a shell uses the same protocol. Worker launch and supervision can be added without giving the scheduler permission to create agents, publish changes or reorganize the workspace on its own.
 
@@ -95,19 +95,26 @@ atc --as W1 read src/session.ts
 atc --as W1 claim src/session.ts test/session.test.ts
 # Edit in the shared checkout.
 atc --as W1 quick
-atc --as W1 diff
-atc --as W1 checkpoint --preview
-atc --as W1 checkpoint -m "Reject expired sessions"
+atc --as W1 diff --mine
+atc --as W1 checkpoint src/session.ts test/session.test.ts -m "Reject expired sessions"
+atc --as W1 task note 12 "Ready for review" --to lead
 atc --as W1 done
 ```
 
 `checkpoint` records a coherent local change and ends the included claims after verifying the captured contents. `done` signals that the worker has finished. Refuse it with unresolved claims or drafts. The lead still reviews the evidence. Neither command publishes anything.
 
-Alternatively, give a teammate an unfinished draft.
+If a separate approval is required, [preview and apply the same selection](docs/operator.md#inspect-and-checkpoint) in place of the one-step checkpoint. A progress note goes to the exact label named by `--to`. Without it, the message goes to other task members. A blocking question pauses everyone on the task.
+
+Alternatively, give a teammate an unfinished draft before saving.
 
 ```sh
 atc --as W1 release
 atc --as W1 handoff 12 --to W3 --note "Cover clock skew in the expiry test"
+# The new owner reviews both drafts before reclaiming them.
+atc --as W3 start 12
+atc --as W3 read src/session.ts
+atc --as W3 read test/session.test.ts
+atc --as W3 claim --review src/session.ts test/session.test.ts
 ```
 
 The lead can request verification while edits continue.
@@ -122,6 +129,8 @@ atc explain 13
 ```
 
 `--workspace` selects the current complete integration. `--task` selects the task tip with its actual ancestors. `--each` requests one run per active task tip. Tasks without checkpoints appear as untested. `show 12.3` retrieves checkpoint 3 of task 12 even if the task has since been restacked. `explain` reports blockers, excluded drafts and why an earlier pass might be outdated.
+
+Use request IDs for waiting, logs and receipts. A single job can serve several requests. A final checks the current inputs afresh. Its pass label leaves task completion, review and publication as separate decisions.
 
 ### The lead's view
 

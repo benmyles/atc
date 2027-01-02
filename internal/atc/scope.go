@@ -186,23 +186,8 @@ func (p *proposal) bindMoveSources(s *State, unchanged map[string]gitstore.Captu
 				incoming[f.Alternate] = true
 			}
 		}
-		m := s.activeMove(s.Claims[path])
-		if m == nil {
-			continue
-		}
-		if m.To == path {
+		if m := s.activeMove(s.Claims[path]); m != nil && m.To == path {
 			reviewed[m.From] = m.Origin
-		}
-		if explicit {
-			other := m.From
-			if path == m.From {
-				other = m.To
-			}
-			_, changed := p.Proposed[other]
-			_, same := unchanged[other]
-			if !changed && !same {
-				return conflict("moved draft needs both paths. Include %q and %q in the checkpoint or review all active claims with checkpoint --preview", m.From, m.To)
-			}
 		}
 	}
 	for _, path := range slices.Sorted(maps.Keys(unchanged)) {
@@ -215,6 +200,9 @@ func (p *proposal) bindMoveSources(s *State, unchanged map[string]gitstore.Captu
 		}
 		if len(sources) == 0 {
 			if explicit {
+				if m := s.activeMove(c); m != nil {
+					return m.partialCheckpoint()
+				}
 				for rule := range p.Proposed {
 					if dir, name := filepath.Split(rule); name == ".gitattributes" && strings.HasPrefix(path, dir) {
 						return conflict("%q has the same Git blob and mode. If changing Git LFS tracking, preserve the file and ask the operator for separate review of a new base", path)
@@ -240,6 +228,14 @@ func (p *proposal) bindMoveSources(s *State, unchanged map[string]gitstore.Captu
 // Original untracked human files need an explicit starting fingerprint:
 // their disappearance does not show up in ordinary Git status.
 func (a *App) unselectedMoves(s *State, p *proposal) error {
+	// Check the final lease set, including implicit selections and recovery.
+	// An unchanged destination can otherwise be dropped while its source
+	// is checkpointed, leaving only half of a reviewed move claimed.
+	for path := range p.Leases {
+		if m := s.activeMove(s.Claims[path]); m != nil && (p.Leases[m.From] == 0 || p.Leases[m.To] == 0) {
+			return m.partialCheckpoint()
+		}
+	}
 	incoming := map[string]bool{}
 	outgoing := map[string]bool{}
 	var adds, deletes bool
@@ -307,6 +303,9 @@ func (a *App) unselectedMoves(s *State, p *proposal) error {
 				current, e := a.repo.MoveCapture(path, true)
 				if e == nil && slices.Contains(moveOIDs(current), origin.OID) && current.Mode != "120000" {
 					continue
+				}
+				if c := s.Claims[path]; origin.ownedBy(c) && c.Session == p.Session && c.Expires > now() {
+					return conflict("possible rename of your draft at %q. Keep the original claims, inspect atc --as %s diff --mine and include both paths in the checkpoint", path, c.Worker)
 				}
 			}
 			return conflict("possible rename of a draft from task %d at %q. Select both paths under the original claims or arrange a reviewed handoff. For unrelated identical files, preserve both edits separately, return the matching paths to their baselines and release claims. Review retire_draft_origins in atc reconcile --preview before reclaiming", origin.Task, path)

@@ -255,6 +255,28 @@ Reproduce each suspected misunderstanding with synthetic data. Improve
 the command or explanation, then test both the correction and the cases
 that should still be refused. Keep live builds and grades immutable.
 
+### Individual usability sessions
+
+For a separately authorized, unscored exercise, keep each fresh session's
+closed `Meter.finish()` result in `receipt.json` beside its original
+`telemetry/` directory. Keep directories private (0700) and files private
+(0600). Compare the baseline first, then the candidate in the same order.
+
+```sh
+python3 -B "$B/agent_feedback.py" --individual "$LAB/before1" "$LAB/after1"
+```
+
+This reads existing files only. It checks the telemetry digest, role,
+model, effort, CLI thread and usage against the one-turn receipt. Duplicate
+threads are refused. Output follows argument order and contains counts
+only. Verify the saved files, remaining claims, actual note recipients and
+applicable checks separately. A nonzero quick command can be intentional.
+A note with no inbox can be intentional too. Keep individual exercises
+separate from the ten team attempts and their score. See the
+[usability observations](../../docs/agent-usability.md).
+
+### Public linter rehearsals
+
 After submission, use `public_linters.py` with separate public rehearsal
 images and a source-only copy of a linter port. The default examples and
 the extra Credo `--suite edges` set have independent input digests.

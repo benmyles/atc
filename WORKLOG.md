@@ -2278,3 +2278,42 @@ file-based Go module proxy and with managed outputs and scratch files.
 The fix retries removal after restoring owner access on disposable
 directories. Cold, warm and final checks plus cleanup passed in the
 local proxy fixture under both 022 and 077 umasks.
+
+## Agent workflow and LFS review · 2027-01-02 UTC
+
+Started from 0.2.5 at ee8c5b1 with eight workers in one checkout.
+Used the installed coordinator for the review and kept trial builds in
+disposable projects. Exercised claims, moves, LFS rules and media,
+dependency plans, journal recovery, messaging, verification evidence,
+delivery and native client bindings. The first pinned workspace race
+check passed during development.
+
+Ran four matched [individual assignments](docs/agent-usability.md) before
+and after the first fixes. The eight metered turns used 1,631,714 tokens.
+A successful handoff had missed the lead's inbox. The repeat reached the
+right inbox but briefly claimed incorrect paths from a subdirectory.
+Added local regressions for that retry and the two-step approval message.
+An initial test re-encoded a preview through a generic map and failed
+review. Saving the exact CLI output fixed the test. We kept the original
+approval validation. The closed study ledger and scoring are unchanged.
+
+The development build passed 1,393 steps across seven SHA-256 workflow
+and verification models. Five 90-second fuzz runs completed 22,632,220
+executions. We compared JSON fields and timings for 50 and 25,000 jobs
+in [90 alternating pairs per command](docs/performance.md#request-ids-in-026).
+These observations preceded the last LFS diagnostics change.
+
+A pointer preview suggested fetching an object when `lfs.storage` actually
+overlapped private state. Reproduced the error on both Git object formats.
+Both preview paths now preserve the reason for cache failures, verify
+the object path again after streaming and advise retrieval only for a
+missing payload. Tests cover absent, invalid, repaired and private-only
+media. A valid ordinary cache cannot mask a damaged private copy.
+Staticcheck passed using the Go 1.25 toolchain. The installed analyzer
+could not decode Go 1.27 export data.
+
+A late comparison found 15 Git inspection and LFS help examples denied
+by the previous hook. The real commands left all files unchanged in a
+disposable repository. Added regressions for those forms, mixed commands
+and the corresponding writes in both shell parsers. Canceled the in-flight
+final for the superseded integration before requesting a new full check.

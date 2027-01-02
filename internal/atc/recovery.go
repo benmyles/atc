@@ -238,7 +238,7 @@ func (a *App) recover(o options) (M, error) {
 	}
 	var it intent
 	if json.Unmarshal([]byte(raw), &it) != nil || !it.validJournal(s, action, worker, phase) {
-		return nil, conflict("inconsistent operation journal")
+		return nil, conflict("inconsistent operation journal for %s. Preserve the checkout and private state. Inspect a verified backup before deciding how to recover", s.Pending)
 	}
 	decision := "finish pinned generation"
 	reason := ""
@@ -332,13 +332,17 @@ func (a *App) recover(o options) (M, error) {
 		return M{"plan": key, "review": review}, nil
 	}
 	if key != o.get("apply") {
-		return nil, conflict("recovery plan changed; inspect atc recover")
+		return nil, conflict("recovery plan changed. Run atc recover --preview --json and review the current decision before applying")
 	}
 	if decision == "abandon incomplete candidate" || decision == "abandon stale candidate" {
 		if err = a.abort(s.Pending, nil); err != nil {
 			return nil, err
 		}
-		return M{"aborted": s.Pending, "preserved": "all live files"}, nil
+		result := M{"aborted": s.Pending, "preserved": "all live files"}
+		if p.Action == "checkpoint" {
+			result["guidance"] = fmt.Sprintf("Checkpoint request retired. Inspect atc --as %s status --mine and atc --as %s diff --mine. Review a fresh preview before using a new request ID.", p.Worker, p.Worker)
+		}
+		return result, nil
 	}
 	return a.commitIntent(&it, true)
 }
@@ -487,7 +491,7 @@ func (a *App) audit(s *State, o options) (M, error) {
 		return m, nil
 	}
 	if o.get("apply") != key {
-		return nil, conflict("recovery plan changed")
+		return nil, conflict("recovery plan changed. Run atc recover --preview --json and review the current audit before applying")
 	}
 	for _, oid := range broken {
 		// Pin is create-only. Existing mismatched refs remain a hard stop.

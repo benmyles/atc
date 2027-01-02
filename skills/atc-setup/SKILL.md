@@ -58,7 +58,10 @@ command = ["go", "test", "-count=1", "./..."]
 
 - `quick` is optional live feedback. Choose a fast command that leaves
   source untouched. `checks.all` is the default verification profile.
+  Use the exact lowercase keys shown. Keep profile names consistent.
   Use literal argument arrays. Set `cwd` relative to the project root.
+  Run `atc quick` for `[quick]`. A command such as `atc check all`
+  selects a separate `[checks.all]` profile.
 - Verification starts from a private pinned checkout. It cannot rely on
   uncommitted scripts or the live dependency installation. For a project
   with an npm lockfile, for example, define `[prepare.deps]` with
@@ -101,11 +104,16 @@ Before trust, `quick_available` can be false even with `[quick]` configured.
 Once approved, run `atc quick` if available and
 `atc check all --workspace --wait` if `all` exists. Report which commands ran,
 what they tested, any outstanding approval or setup failure, and which
-files changed. Use `atc logs REQUEST` to diagnose a failed check.
+files changed. Use the request ID from the check to inspect
+`atc logs REQUEST` and `atc receipt REQUEST`. A silent command may have
+an empty log. Confirm the result in the receipt.
 
 Show the first real step without creating dummy work. A lead can use
 `atc task add NAME --owner W1`, then the worker uses the returned ID
-with `atc --as W1 start ID` and claims exact files before editing.
+with `atc --as W1 start ID` by itself and claims exact files before editing.
+Give the worker the exact case-sensitive lead label for updates. The
+default is `lead`. A solo task needs `task note ID TEXT --to lead` for
+an update to reach that inbox.
 `atc help lead` and `atc help worker` work without project hooks.
 `atc remove` removes project integrations. `atc uninstall` removes the
 user installation and executable. Neither is a project setup step.

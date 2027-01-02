@@ -2,10 +2,13 @@
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
-from agent_feedback import issues, summarize
+from agent_feedback import individual, individual_signals, issues, summarize
+from codex_team import EFFORT, MODEL
 from judge.common import tree_hash
 
 
@@ -72,6 +75,75 @@ class AgentFeedbackTests(unittest.TestCase):
             stream.write_text("tampered")
             with self.assertRaises(ValueError):
                 summarize(job)
+
+    def test_individual_signals_do_not_classify_expected_failures_as_mistakes(self):
+        for command, output, code, signal in [
+            ("read old new", "atc: unexpected arguments for read", 2, "read_argument_count"),
+            ("read old new", "atc: Read one file per call", 2, "read_argument_count"),
+            ("task note 1 private", "No inbox received it.", 0, "note_without_inbox"),
+            ("task note 1 x --json", '{"ok":true,"version":1,"recipients":[]}', 0, "note_without_inbox"),
+            ("task note 1 x --to Lead", "Lead and lead have separate inboxes", 0, "lead_case_warning"),
+            ("logs 2", "", 0, "empty_command_output_with_logs"),
+            ("receipt 2", "private", 0, "receipt_requested"),
+            ("quick", "private", 1, "quick_command_nonzero"),
+        ]:
+            with self.subTest(signal):
+                item = dict(event("atc --as=W1 " + command, output), exit_code=code)
+                self.assertIn(signal, individual_signals(item))
+                self.assertNotIn(signal, issues(item))
+        item = dict(event("atc task note 1 'quick receipt 2 logs 2'", ""), exit_code=1)
+        self.assertEqual(individual_signals(item), {"commands_with_atc", "nonblocking_note"})
+
+    def test_individual_event_integrity_and_private_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            job = Path(folder)
+            traces = job / "telemetry"
+            traces.mkdir(mode=0o700)
+            stream = traces / "0.events"
+            rows = [
+                dict(type="thread.started", thread_id="fixture-private"),
+                dict(type="item.completed", item=event("atc help claim", "private")),
+                dict(type="item.completed", item=dict(type="agent_message", text="private")),
+                dict(type="turn.completed", usage=dict(input_tokens=20, output_tokens=3)),
+            ]
+            stream.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            stream.chmod(0o600)
+            turn = dict(index=0, role="lead", thread="fixture-private", responses=1,
+                        model=MODEL, effort=EFFORT["lead"], service_tier="default",
+                        input_tokens=20, output_tokens=3, thread_totals=[20, 3])
+            receipt = dict(closed=True, turns=[turn], tokens=23, raw_sha256=tree_hash(traces))
+            path = job / "receipt.json"
+            path.write_text(json.dumps(receipt))
+            path.chmod(0o600)
+
+            def run(*jobs):
+                script = Path(__file__).with_name("agent_feedback.py")
+                result = subprocess.run([sys.executable, "-B", script, "--individual", *jobs],
+                                        text=True, capture_output=True)
+                self.assertNotIn("private", result.stdout + result.stderr)
+                self.assertNotIn(folder, result.stdout + result.stderr)
+                return result
+
+            summary = dict(commands=1, tokens=23, signals=dict(commands_with_atc=1, help_requested=1))
+            self.assertEqual(json.loads(run(job).stdout),
+                             dict(scope="individual_usability_only", sessions=[summary]))
+            self.assertNotEqual(run(job, job).returncode, 0)
+            for change in [dict(tokens=24), dict(tokens=23.0), dict(closed=False),
+                           dict(turns=[turn, turn]), dict(turns=[dict(turn, role="W1")]),
+                           dict(turns=[dict(turn, responses=0)]), dict(turns=[dict(turn, thread="other")])]:
+                path.write_text(json.dumps(receipt | change))
+                with self.assertRaises(ValueError):
+                    individual(job)
+            path.write_text(json.dumps(receipt))
+            stream.chmod(0o644)
+            with self.assertRaises(ValueError):
+                individual(job)
+            stream.chmod(0o600)
+            stream.write_text(stream.read_text() + "{}\n")
+            self.assertNotEqual(run(job).returncode, 0)
+            stream.write_text('{"type":"private"}')
+            path.write_text(json.dumps(receipt | dict(raw_sha256=tree_hash(traces))))
+            self.assertNotEqual(run(job).returncode, 0)
 
 
 if __name__ == "__main__":

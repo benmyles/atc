@@ -1,12 +1,20 @@
-# ATC 0.2.5 engineering report
+# ATC 0.2.6 engineering report
 
-**2027-01-01 UTC · Linux release candidate, SQLite schema 3**
+**2027-01-02 UTC · Linux release candidate, SQLite schema 3**
 
 The CLI is ready for local use by cooperating workers in a shared
 checkout. The study provides one successful matched comparison. It
 does **not** establish a general productivity improvement.
 
 ## What shipped
+
+Version 0.2.6 makes draft ownership, inbox recipients, approval steps
+and final results visible at the point of use. It rejects ambiguous
+settings and catches changes in LFS tracking earlier. Export checks the
+destination and retained payloads before handing files to checkout and
+commit hooks. The [individual Codex exercises](agent-usability.md)
+describe the behavior that prompted the changes and the retries that
+remained. The original team study is unchanged.
 
 Version 0.2.5 checks how attributes map each file between its ordinary
 bytes, Git pointer and expanded payload. It preserves move history across
@@ -46,7 +54,7 @@ export and a separately authorized publication step.
 
 Worker feedback led to directory planning, nonblocking notes, specific
 help, claim renewal reminders, scoped line counts and approval from a
-saved preview. The latest handoff replay preserved an unrelated worker's
+saved preview. An earlier handoff replay preserved an unrelated worker's
 draft and the human's staged change. An edited move released both claims
 while recording only the changed destination.
 
@@ -132,5 +140,4 @@ agent use. Roll out with the [operator guide](operator.md).
 ATC assumes local Linux filesystems, cooperative writers, regular files,
 one code parent per task and a single supervised verification slot.
 It cannot assign arbitrary overlapping edits or certify a remote host's
-policies. Delivery tests used disposable local remotes. No project work
-was published.
+policies. Delivery tests used disposable local remotes.

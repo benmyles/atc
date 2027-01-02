@@ -10,7 +10,10 @@ provide no access control against another process with the same user account.
 Review the task, its ordered code dependencies, public messages and check
 receipts first. In this example the imported live base is still current.
 Choose an unused short branch name and a new directory outside all checkouts
-and Git stores. Its parent must already exist and resolve without symlinks.
+and Git stores, including bare repositories. Its parent must already
+exist and resolve without symlinks. Pick a branch without a prefix
+conflict. An existing `review` blocks `review/auth` and an existing
+`review/auth` blocks `review`. Siblings such as `review/search` can coexist.
 
 ```sh
 atc review --task 12
@@ -54,8 +57,10 @@ The new ordinary commit has a different identity. ATC imports it by full ID
 into the private store for fresh verification. Use the top-level `export`
 value returned for that operation as `export_id`. The `all` profile here is a
 trusted project check. Run every required profile for the task and its
-ancestors against this exact export. Inspect the resulting receipts before
-requesting publication.
+ancestors against this exact export. The successful export reply lists
+those commands in `check_commands`. Use the returned `export` ID for
+verification. Each preview's top-level `plan` is only for approval of
+that operation. Inspect the check receipts before requesting publication.
 
 ```sh
 atc check all --export "$export_id" --wait
@@ -98,9 +103,15 @@ Intermediate versions confined to private checkpoints stay private.
 
 Export verifies the content and copies approved payloads into the ordinary
 LFS cache before creating the linked checkout. It checks expanded files
-and pointer blobs separately. Publication verifies the ordinary cache and
-uses Git LFS to upload the approved object IDs to the named remote before
-pushing the ref. Review the project's LFS endpoint, including any
+and pointer blobs separately. The initial index update suppresses LFS
+smudging to avoid an implicit download. A `post-index-change` hook can
+see pointers at that stage. ATC expands retained payloads for checkout
+and commit hooks and checks that the approved media remain available.
+
+Publication checks remote branch prefix conflicts before uploading.
+It verifies the ordinary cache and uses Git LFS to upload the approved
+object IDs to the named remote before pushing the ref. Review the
+project's LFS endpoint, including any
 `.lfsconfig`, and any lock policy. The normal Git pre-push hook still runs.
 
 Look for `pre_push_may_upload_history` on a publication plan. An executable

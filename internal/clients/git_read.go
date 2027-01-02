@@ -37,6 +37,17 @@ func gitRead(args []string) bool {
 		if writesOutput(args) {
 			return false
 		}
+		// Recognize a help request only in place of the entire argument
+		// list. Unknown aliases and external commands retain their policy.
+		if helpOnly(args) {
+			switch arg {
+			case "add", "am", "apply", "bisect", "branch", "bundle", "checkout", "cherry-pick",
+				"clean", "clone", "commit", "config", "fetch", "gc", "init", "merge", "mv", "notes",
+				"pull", "push", "rebase", "remote", "reset", "restore", "revert", "rm",
+				"sparse-checkout", "stash", "submodule", "switch", "tag", "worktree":
+				return true
+			}
+		}
 		switch arg {
 		case "status", "diff", "diff-files", "diff-index", "diff-tree", "range-diff", "log", "shortlog", "show", "show-branch", "show-ref",
 			"rev-parse", "rev-list", "describe", "name-rev", "merge-base", "for-each-ref",
@@ -65,7 +76,7 @@ func gitRead(args []string) bool {
 				return len(flag) > 2 && strings.HasPrefix("--lost-found", flag)
 			})
 		case "branch", "tag":
-			return listRefs(args)
+			return listRefs(args, arg == "tag")
 		case "config":
 			return configRead(args)
 		case "remote":
@@ -73,7 +84,9 @@ func gitRead(args []string) bool {
 				args = args[1:]
 			}
 			return len(args) == 0 || args[0] == "get-url" || args[0] == "show"
-		case "worktree":
+		case "bundle":
+			return len(args) > 0 && (args[0] == "list-heads" || args[0] == "verify")
+		case "worktree", "sparse-checkout":
 			return len(args) > 0 && args[0] == "list"
 		case "stash":
 			return len(args) > 0 && (args[0] == "list" || args[0] == "show")
@@ -85,6 +98,9 @@ func gitRead(args []string) bool {
 			}
 			return len(args) == 1 && args[0] != "" && !strings.HasPrefix(args[0], "-")
 		case "submodule":
+			for len(args) > 0 && (args[0] == "-q" || args[0] == "--quiet" || args[0] == "--cached") {
+				args = args[1:]
+			}
 			return len(args) == 0 || args[0] == "status" || args[0] == "summary"
 		case "notes":
 			return len(args) == 0 || args[0] == "list" || args[0] == "show"
@@ -108,15 +124,20 @@ func writesOutput(args []string) bool {
 	return false
 }
 
+func helpOnly(args []string) bool {
+	return len(args) == 1 && (args[0] == "-h" || args[0] == "--help")
+}
+
 func lfsRead(args []string) bool {
 	if len(args) == 0 {
 		return true
 	}
-	help := len(args) == 2 && (args[1] == "-h" || args[1] == "--help")
+	help := helpOnly(args[1:])
 	switch args[0] {
 	case "version", "env", "help", "--version", "--help", "ls-files", "status", "locks", "pointer":
 		return true
-	case "track":
+	case "track", "untrack", "checkout", "fetch", "fsck", "install", "lock", "unlock",
+		"migrate", "prune", "pull", "push", "uninstall", "update":
 		// Even listing patterns and --dry-run can install Git hooks.
 		return help
 	case "logs":
@@ -127,10 +148,15 @@ func lfsRead(args []string) bool {
 
 // A bare branch/tag name creates a ref. Explicit list mode accepts patterns,
 // and short options can be combined (e.g. branch -avv).
-func listRefs(args []string) bool {
+func listRefs(args []string, tag bool) bool {
 	listing := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		// Only tag accepts -n or -nNUM to show annotation lines.
+		// Keep checking for a bare name or a mutating option.
+		if tag && strings.HasPrefix(a, "-n") && strings.Trim(a[2:], "0123456789") == "" {
+			continue
+		}
 		key, _, value := strings.Cut(a, "=")
 		switch key {
 		case "--list", "--show-current":

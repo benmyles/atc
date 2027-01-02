@@ -110,7 +110,7 @@ func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
 	if r.ID <= 0 || json.Unmarshal(input, &in) != nil {
 		return malformed()
 	}
-	r.Commit, r.Selector, r.Task = in.Commit, in.Selector, in.Task
+	r.setTarget(in)
 	if raw == nil {
 		if canceledAt.Valid || r.Status != "running" && r.Status != "queued" ||
 			r.Status == "queued" && result != nil || !in.matchesKey(key, input) {

@@ -75,6 +75,14 @@ example, `go test -count=1` disables the Go test-result cache.
 
 ## Settings
 
+Use lowercase names for ATC sections and settings, including `[quick]`,
+`[checks.NAME]`, `[prepare.NAME]`, `[runner]`, `command` and `cwd`. Profile
+and installer names are case-sensitive. For example, `[checks.Unit]`
+defines `atc check Unit`. ATC rejects `[Quick]` and `Command`, even when
+a lowercase entry is also present. Use an argument array such as
+`command = ["go", "test", "./..."]`. The first argument names a program.
+Run `atc doctor` after editing and review the new digest before trust.
+
 | Setting | Meaning |
 | --- | --- |
 | `lease_seconds` | Claim lifetime after policy approval, 1 through 86,400 seconds. The default is 300. |
@@ -108,7 +116,10 @@ appears at a watched path when the selected revision has no such input.
 It inherits development settings, dropping Git and ATC overrides. It takes
 no verification slot and earns no verification credit. Use
 `atc --as W1 quick --resource build` when a tool needs exclusive access to a
-shared live resource.
+shared live resource. `atc quick` selects `[quick]`. A check called
+`quick` requires its own `[checks.quick]` definition. An unrelated live
+failure can coexist with passing evidence for a saved task. Keep the
+diagnostic and notify the worker holding that file.
 
 **Checks** run on Linux in an independent Git checkout under
 `verification/<slot>/` in ATC state. ATC fetches the exact private pin, checks

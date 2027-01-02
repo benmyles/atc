@@ -207,7 +207,10 @@ func (a *App) historyCommand(o options) (M, error) {
 			return nil, bad("choose --preview or --apply")
 		}
 		if !o.has("preview") && strings.TrimSpace(o.get("message")) == "" {
-			return nil, bad("provide a checkpoint message with -m")
+			if o.has("apply") {
+				return nil, bad("provide a checkpoint message with -m MESSAGE on the --apply command. Repeat the same paths you previewed")
+			}
+			return nil, bad("use checkpoint --preview --json to review, or provide a checkpoint message with -m MESSAGE to save")
 		}
 	} else if err := o.approval(); err != nil {
 		return nil, err
@@ -266,7 +269,10 @@ func (a *App) historyCommand(o options) (M, error) {
 		return M{"plan": key, "review": p}, nil
 	}
 	if o.has("apply") && o.get("apply") != key {
-		return nil, conflict("stale %s preview; inspect a new --preview before applying", o.cmd)
+		if o.cmd == "checkpoint" {
+			return nil, conflict("stale checkpoint preview. Review atc --as %s diff --mine, then save and review a fresh checkpoint --preview --json. Use the same paths and worker on both preview and apply", a.worker)
+		}
+		return nil, conflict("stale %s preview. Repeat the same worker and arguments with --preview --json and review the new plan before applying", o.cmd)
 	}
 	id := first(o.get("request-id"), uuid())
 	it := &intent{ID: id, Plan: p, Message: first(o.get("message"), historyMessage(p)), Timings: map[string]int64{}}
@@ -520,11 +526,53 @@ func (a *App) planCheckpoint(s *State, o options, p *proposal) error {
 	}
 	for _, path := range reviewed {
 		if local[path] != integrated[path] || integrated[path] != selected[path].Baseline {
-			return conflict("different task baseline at %q; review atc depends, hand off the draft or separate the edits", path)
+			if id := a.contributingParent(s, p, path, integrated); id != 0 {
+				return conflict("different task baseline at %q. Compare atc --as %s diff --mine with atc diff --task %d. If you need that work, ask the lead to review atc depends %d %d --preview. Otherwise hand off the draft or separate the edits", path, p.Worker, id, p.Task, id)
+			}
+			return conflict("different task baseline at %q. Preserve the draft and review atc --as %s diff --mine and atc history with the lead. Consider a dependency, handoff or separate edits", path, p.Worker)
+		}
+	}
+	// A live rule can make a retained LFS path look ordinary even for
+	// a new file. Reject that selection before offering a plan or writing
+	// private objects. Selected rules are checked during composition.
+	for _, rev := range slices.Compact([]string{p.Current, p.Integration}) {
+		if err := a.repo.CheckCheckpointTracking(rev, p.Proposed); err != nil {
+			return conflict("review the proposed Git attributes and selection: %v", err)
 		}
 	}
 	return nil
 }
+
+// Suggest a first parent only for a new independent task. It must
+// contribute the conflicting path and match every selected baseline.
+// An existing stack would require reviewing what a replay might drop.
+func (a *App) contributingParent(s *State, p *proposal, path string, integrated map[string]gitstore.Entry) int {
+	if p.Parent != 0 || s.Tasks[p.Task].Tip != "" {
+		return 0
+	}
+	for name, before := range p.Before {
+		if integrated[name] != before.Entry {
+			return 0
+		}
+	}
+	paths := p.reviewedPaths()
+	for _, id := range s.order() {
+		parent := s.Tasks[id]
+		if parent.Tip == "" || s.blocker(parent) != "" || s.depends(id, p.Task) {
+			continue
+		}
+		files, err := a.repo.Entries(parent.Tip, paths)
+		if err != nil || !maps.Equal(files, integrated) {
+			continue
+		}
+		old, err := a.repo.Entries(parent.ParentTip, []string{path})
+		if err == nil && old[path] != integrated[path] {
+			return id
+		}
+	}
+	return 0
+}
+
 func (a *App) build(s *State, it *intent) error {
 	p := &it.Plan
 	if p.Action == "reconcile" {

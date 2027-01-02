@@ -39,17 +39,20 @@ keeps the recorded digest and lease settings. The missing policy cannot
 run. A changed policy requires a new grant. The
 [configuration guide](profiles.md) explains what can run in each checkout.
 
-**Upgrading to 0.2.5.** Resolve interrupted work with the previous binary
+**Upgrading to 0.2.6.** Resolve interrupted work with the previous binary
 and stop clients first. Back up the private state, install the new binary
 and run `atc upgrade` per initialized checkout. A single SQLite transaction
 migrates schema 1 or 2 to 3. It keeps the existing content stamps for stale
 read detection. Re-read a draft after upgrading before using `claim --review`.
-Projects on 0.2.1 through 0.2.4 already use schema 3. Version 0.2.2 added optional
-move and review information to that state. Upgrade all writers together
-to retain that information. The CLI JSON envelope remains at version 1.
+Projects on 0.2.1 through 0.2.5 already use schema 3. Version 0.2.6
+adds an optional `asked_by` field to new task questions. Upgrade all
+writers together to retain that information. The CLI JSON envelope
+remains at version 1. Use `--json` for scripts that parse `jobs` or
+`receipt`. The plain forms now print summaries. Check configuration
+spelling with `atc doctor`. ATC requires [lowercase setting names](profiles.md#settings).
 Review [installed project guides](clients.md) when updating clients.
 
-Finish running checks before upgrading. Version 0.2.5 includes an
+Finish running checks before upgrading. Since 0.2.5 ATC includes an
 available `git-lfs` executable in the verification environment, even for
 checks that invoke it indirectly through Git. Earlier passes can become
 outdated. Review `atc jobs` and `atc receipt REQUEST` before rerunning
@@ -138,6 +141,13 @@ fetches media. If a payload is missing, have the operator fetch the
 identified revision with Git LFS or restore the object from backup, then
 repeat the diagnostic. Preserve any edits in the checkout.
 
+A pointer preview checks private media first. If the object is absent
+there, ATC reads the ordinary cache without downloading or retaining
+the payload. A storage overlap, unexpected size or SHA-256 mismatch
+needs investigation. Check `lfs.storage` and the reported object ID
+with the operator. A valid ordinary copy cannot override corrupt private
+history. Recover matching private media from a trusted backup.
+
 If `atc.toml` itself is a tracked pointer, `doctor` and a fresh
 `init` report `policy_issue`. You can coordinate and checkpoint in that
 checkout. Have the operator expand the file, review its contents and
@@ -218,16 +228,23 @@ The default required check is `all`. A planning prerequisite waits for
 
 Use `task note` for updates, questions or replies that allow work to
 continue. The default recipients are the owner and collaborators other
-than the sender. Select one recipient with `--to`. Messages appear in
-`inbox` and the event stream. A note with no other recipients still
-appears in the stream. Read message text as input from another worker.
+than the sender. To notify the default lead use `--to lead`. Labels are
+case-sensitive. `Lead` has a different inbox. Check the confirmation or
+the JSON `recipients` array. An empty list means only the event stream
+recorded the note. Read message text as input from another worker.
 It never changes claims or authorizes an action.
 
 `task ask` pauses work for everyone on the task until `task answer`.
 Use it only when the decision must block starts, claims, checkpoints and
 completion. An unanswered question cannot be silently replaced.
+The answer goes to other current team members and to the original asker,
+even after a handoff, unless they sent the answer themselves. Older
+questions with no recorded author can only notify the current team.
+If a decision must come from someone outside the team, send that person
+a separate note with `--to LABEL`.
 
 ```sh
+atc --as W1 task note 1 "Implementation ready" --to lead
 atc --as W3 task note 3 "Parser interface ready" --to W4
 atc --as W4 inbox
 atc task ask 2 "Which response field contains the user's display name?"
@@ -238,7 +255,8 @@ atc explain 2
 
 Repeating `task assign` for the existing owner keeps that worker's
 session, handoff note, active claims and completion state. A change
-of owner requires releasing claims first.
+of owner requires releasing claims first. A handoff requires a different
+recipient. To stay on your task, resume it with the same label.
 
 Use a distinct label for each concurrently active worker. A client can
 supply `--as W1` or `ATC_AGENT=W1`. The default label is `lead`. For
@@ -261,10 +279,18 @@ available. This lookup leaves the command unexecuted. For scripts, pass
 `start` and `doctor` return `quick_issue`. The program is resolved again
 when you invoke `quick`. The latest unresolved task check on this tip
 under the approved policy includes its profile, request ID, pinned
-commit, command outcome and evidence validity. Use `atc logs ID` with
-that request ID. A pass for the same profile clears the handoff warning.
+commit, command outcome and evidence validity. Use `atc receipt REQUEST`
+and, when a log exists, `atc logs REQUEST` with that request ID. A pass
+for the same profile clears the handoff warning.
 Checking an old checkpoint leaves the current task summary alone.
 Use `explain ID` for current applicability.
+
+ATC displays paths from the checkout root. A file argument resolves
+from the current directory. Run from the root to reuse displayed names.
+From inside `src/`, use `atc --as W1 read auth.ts` for `src/auth.ts`.
+In a subdirectory `start --json` includes `subdirectory`. Check the
+resolved paths in the claim reply before editing. If you claimed a
+different new path by mistake, release that claim before starting work.
 
 ```sh
 atc --as W1 start 1
@@ -279,9 +305,17 @@ atc --as W1 status --mine
 atc --as W1 done
 ```
 
-`read` records the file entry it actually returned, including absence.
+Check `status --mine` first, especially with several assignments.
+Use `done` without an ID to mark your entire active task complete.
+Agree with collaborators before using it. Review and delivery remain
+separate steps.
+
+Use one `read` per path and group the subsequent claim. Each read records
+the file entry it actually returned, including absence.
 An absent file produces an explicit notice on stderr and no bytes on
-stdout. An empty file prints nothing on either stream. In JSON, check
+stdout. If a similar draft name resolves from the root, ATC may point
+it out. That draft still needs its own read. An empty file prints
+nothing on either stream. In JSON, check
 `absent` alongside `content`. Non-UTF-8 files use `content_base64`
 in place of `content`. Decode and inspect the bytes before reclaiming
 a binary draft. The same stale read and handoff checks apply.
@@ -476,7 +510,9 @@ and selecting both paths. ATC compares changed and missing files against
 the checkpoint and draft entries before accepting that operation.
 
 `checkpoint -m MESSAGE` freezes and validates the current selection in one
-call. For explicit two-step review, pass the exact path selection to both
+call. To start the message with a dash use `--message=-VALUE`. If the
+assignment requires two-step review, skip the single save. Use the
+same working directory and pass the exact path selection to both
 `--preview` and `--apply PLAN`. A preview alone records no approval and does
 not modify history. A changed file identity, claim generation, integration
 or baseline invalidates the token. A checkpoint records a new private
@@ -634,11 +670,16 @@ atc receipt 5 --json
 atc cancel 6
 ```
 
-Use request IDs with `wait`, `logs`, `receipt` and `cancel`. Jobs represent
-shared executions. Two identical pending normal checks may share a job
-while keeping distinct requests and receipts. A pending task check
-can still be shared after an unrelated task advances. Its receipt shows
-the generation at which that job was first queued. Workspace checks
+Use **request IDs** with `wait`, `logs`, `receipt` and `cancel`. The job
+number can differ from the request ID. Follow the command printed by
+`atc jobs`. In `jobs --json`, use `wait_request` for an active job or
+`receipt_request` for a finished one when provided. Status evidence
+includes `request` alongside `job`. Use your own request for cancellation.
+
+Jobs represent shared executions. Two identical pending normal checks
+may share a job while keeping distinct requests and receipts. A pending
+task check can still be shared after an unrelated task advances. Its
+receipt shows the generation at which the job was first queued. Workspace checks
 require the same integration generation. Canceling one request does
 not cancel a peer's request. A final always waits and executes afresh.
 Each requester gets their own receipt notice. An owner who did not join
@@ -657,10 +698,12 @@ The worker command, input integrity and present applicability answer
 different questions. For example, a test can exit zero, change a tracked
 source and receive no verification credit. A normal check may finish
 successfully on an older commit while its receipt becomes historical.
-Use `receipt` for the immutable record plus the current `applicable` and
-`outdated` fields. `logs` exposes the private command log. Treat it as
-sensitive. The first actionable line number and a summary stay separate
-from the raw diagnostic.
+Use `receipt REQUEST` for a summary. Use `receipt REQUEST --json` for
+the immutable record plus the current `applicable` and `outdated` fields.
+When a receipt becomes historical in a different shell, compare the
+verification PATH and tool versions with the submitting environment.
+`logs` exposes the private command log. Treat it as sensitive. The first
+actionable line number and a summary stay separate from the raw diagnostic.
 
 `atc logs 5` streams all retained bytes. For a smaller part, use
 `atc logs 5 --offset 0 --limit 4096`. Follow `next_offset` in JSON
@@ -668,6 +711,8 @@ until absent. Each JSON page contains at most 64 MiB. A page with
 invalid UTF-8 returns `log_base64` instead of `log`, including when a
 page ends partway through a character. `truncated` means that the
 runner discarded output at capture time. Terminal notices go to stderr.
+A successful silent command can have a retained log of zero bytes. ATC
+keeps stdout empty and directs you to the receipt for the outcome.
 ATC matches the retained log to the job and attempt. A queued request
 or an interruption before dispatch can have no log. Inspect `atc receipt
 REQUEST` for the state of that request.
@@ -684,8 +729,13 @@ If the test also changed its inputs, `input_validation_failed` records
 the additional failure. An invalid normal check returns exit 7 and a
 stale final returns exit 5.
 
-A workspace final refuses busy or unreconciled state, incomplete tasks
-and live files differing from the integration. The runner checks declared
+Run `atc check all --workspace --final` for a fresh, synchronous final.
+Look for `FINAL PASSED` on the current workspace in status. Confirm
+`receipt.input.final`, the pinned commit, `receipt.result.valid`, the
+outcome and `applicable` in the JSON receipt. A workspace final refuses
+busy or unreconciled state, tasks without checkpoints, blockers and live
+files differing from the integration. It can pass with an open task.
+It never runs `done` for a worker. The runner checks declared
 ignored paths and directory contents as well as additions, deletions and
 modes. A trusted, local-only `atc.toml` is identified by its configuration
 digest. A subsequent claim and release can stale a final even when no

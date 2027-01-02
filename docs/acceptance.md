@@ -7,9 +7,30 @@ to executable evidence. The [operator guide](operator.md) describes the
 supported interface. The [performance report](performance.md) separates
 toolchain measurements from the [live application study](study.md).
 
-The current candidate is 0.2.5, schema 3. It includes post-study changes.
+The current candidate is 0.2.6, schema 3. It includes post-study changes.
 The two live builds that completed ports were 0.1.1 and 0.2.0. The
 [per-run data](study.csv) retains failures, partial usage and elapsed time.
+
+## Agent guidance and workflow regressions · 0.2.6
+
+The [eight-session report](agent-usability.md) records the separate
+Codex observations. Exercise the corresponding behaviors locally with
+the following commands. These use synthetic events and local repositories.
+
+```sh
+go test -race ./internal/atc -run 'Test(AbsentSubdirectoryRead|SubdirectoryHandoff|SoloNoteDelivery|ClaimExplains|RequestGuidance|CheckpointApprovalGuidance|CheckpointPreviewChecksIntegrationTracking)'
+go test -race ./internal/delivery -run 'Test(ExportRejects|PublicationRejects|ExportDoesNotFetch)'
+python3 -B experiments/swarm/test_agent_feedback.py -v
+```
+
+A mistaken read cannot acknowledge another draft. The explicit preview
+must survive a separate call with identical path resolution. A check of
+the same commit can have different selectors, request IDs and applicable
+evidence. An invalid or historical result must never acquire a current
+pass label. Publication must refuse a conflicting branch before media
+transfer. Run the complete Go and offline suites below for the remaining
+cases, including interrupted history updates, configuration parsing and
+native hook callbacks.
 
 ## Cross-feature regressions · 0.2.5
 

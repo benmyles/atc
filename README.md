@@ -2,7 +2,7 @@
 
 A local coordinator for coding agents working in one checkout. Agents use `atc` to claim files, record checkpoints and run checks. ATC uses native Git for history and SQLite for coordination.
 
-**Linux release candidate 0.2.5** · The CLI implements a shared worker checkout,
+**Linux release candidate 0.2.6** · The CLI implements a shared worker checkout,
 private task histories, reviewed one-parent stacks and one supervised
 verification slot. Start with the [engineering report](docs/report.md)
 for results and limitations. The [six-hour bug hunt](docs/bug-hunt.md)
@@ -13,7 +13,13 @@ the [application study](docs/study.md) for measured results and failures.
 The [ten-run study](docs/study.csv) is closed. Both ripgrep ports passed
 139/139. On that pair ATC used 22.4% less team time and 6.3% more tokens.
 The full study is inconclusive. Releases from 0.2.1 onward followed the
-last live run and have separate local validation.
+last team run and have separate validation.
+
+Version 0.2.6 clarifies draft handoffs, note delivery, approval and final
+verification. [Eight individual Codex sessions](docs/agent-usability.md)
+exposed a missed lead message and a subdirectory path mistake. The release
+also checks LFS tracking before previewing a checkpoint and checks branch
+name conflicts before uploading media.
 
 Version 0.2.5 improves [Git LFS](docs/operator.md#git-lfs) handling across
 private history, verification, restore and delivery. It also fixes lease
@@ -96,6 +102,7 @@ atc --as W1 diff --mine --stat
 atc --as W1 diff --mine
 atc --as W1 checkpoint -m "Reject expired sessions"
 atc --as W1 status --mine
+atc --as W1 task note 12 "Ready for review" --to lead
 atc --as W1 done
 
 # Lead commands
@@ -133,9 +140,9 @@ can name a directory for planning. Workers still claim individual files.
 `start` lists that worker's claims, draft review requirements and commands.
 The claim reply reports the lease. During long edits, extend it with
 `atc --as W1 renew` before it expires.
-Send progress with `atc task note 12 "Interfaces ready"`. Use `task ask`
-only for a decision that must stop work. Use `atc board` in a separate
-terminal for continuous updates.
+Use the lead's exact label with `--to`. A note without it reaches only
+other assignees. Use `task ask` for a decision that must stop work.
+Use `atc board` in a separate terminal for continuous updates.
 
 - [Operator guide](docs/operator.md) covers commands, JSON, conflicts, recovery and limits.
 - [Configuration and checks](docs/profiles.md) covers trusted recipes, private installs and caches.

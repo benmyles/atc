@@ -77,7 +77,11 @@ func TestNextWaitsOnRelevantRequestAndKeepsWorker(t *testing.T) {
 	d.unblock()
 	d.ok("wait", mine)
 	d.expect(assertion, "--as", "Builder", "wait", fresh)
+	next("atc --as Builder logs " + fresh)
+	d.commit("Builder", "auth", "first again\n")
 	next(run)
+	d.ok("--as", "Builder", "check", "pause", "--task", "1", "--wait")
+	next("review the task contribution")
 }
 
 func TestNextWaitFiltersPendingInputs(t *testing.T) {

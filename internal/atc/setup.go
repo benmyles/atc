@@ -359,7 +359,7 @@ func (a *App) trustPolicy(expected string) (Project, error) {
 		return Project{}, missing("%v", err)
 	}
 	if expected != "" && expected != cfg.Digest {
-		return Project{}, conflict("reviewed configuration has changed")
+		return Project{}, conflict("reviewed atc.toml digest does not match. Inspect atc doctor --json and review the current policy before approving its config_digest")
 	}
 	var project Project
 	err = a.changeChecked(func(tx *sql.Tx, s *State) error {
@@ -395,13 +395,19 @@ func (a *App) policy(s *State) (runner.Config, error) {
 		return cfg, missing("no atc.toml. Define the quick command or check profiles, then review the policy with atc doctor")
 	}
 	if s.Project.Trusted == "" || cfg.Digest != s.Project.Trusted {
-		return cfg, missing("review atc.toml and run atc trust --digest %s", cfg.Digest)
+		return cfg, missing("review atc.toml with atc doctor. With operator approval, run atc trust --digest %s", cfg.Digest)
 	}
 	return cfg, nil
 }
 func quickAvailability(cfg runner.Config, trusted string, loadErr error) (bool, error) {
-	if loadErr != nil || trusted == "" || cfg.Digest != trusted || len(cfg.Quick.Command) == 0 {
+	if loadErr != nil {
+		return false, errors.New("cannot load atc.toml. Inspect the policy with atc doctor")
+	}
+	if len(cfg.Quick.Command) == 0 {
 		return false, nil
+	}
+	if trusted == "" || cfg.Digest != trusted {
+		return false, errors.New("the current atc.toml requires operator approval. Review the policy with atc doctor")
 	}
 	err := runner.CheckQuick(cfg.Root, cfg)
 	return err == nil, err
@@ -485,12 +491,7 @@ func doctor(cwd string) (M, error) {
 		problems = append(problems, configErr.Error())
 	} else {
 		m["config_digest"] = cfg.Digest
-		var names []string
-		for name := range cfg.Checks {
-			names = append(names, name)
-		}
-		slices.Sort(names)
-		m["checks"] = names
+		m["checks"] = cfg.CheckNames()
 	}
 	m["trusted"] = false
 	m["quick_available"] = false

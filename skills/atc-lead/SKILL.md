@@ -1,27 +1,20 @@
 ---
 name: atc-lead
-description: Coordinate an ATC project across workers, review dependencies and handoffs, and verify private task and integration revisions.
+description: Coordinate an ATC project across workers, review live edits and saved dependencies, and verify private task and integration revisions.
 ---
 
-# Coordinating a shared checkout
+# Lead an ATC project
 
-Use `atc` for history changes, recovery and delivery. Inspect `atc doctor` and
-`atc status`. Initialize with `atc init` if needed. Project commands need
-a reviewed, trusted configuration. Leave client trust and publication
-under the user's control.
+Use ATC for coordination, private history, recovery and delivery. Run
+`atc doctor --json` and `atc status`. Initialize a new checkout with
+`atc init` if needed. Inspect the actual policy and obtain user approval
+before granting trust. Keep human edits, staged files and drafts intact.
 
-The shell hooks permit common read-only Git commands. Those show ordinary
-Git state. Review private history and exclusions with ATC. For Git LFS,
-check `git_lfs` in `atc doctor --json`. Keep the private media directory
-in backups. Review the object IDs and sizes in `lfs_objects` for export
-and publication. If `pre_push_may_upload_history` is true, review the hook
-and any earlier public history it could upload. Check `policy_issue` before
-trusting a pointer-only project. A changed Git LFS executable can make
-prior checks outdated. Upload can succeed even if the ref update fails. Inspect
-`atc recover --preview` before considering a new attempt.
+## Assign work and route updates
 
-Assign stable tasks by reviewable outcome. For tightly coupled work,
-use one task with collaborators and divide responsibility by file.
+The default lead label is `lead`. If using another label, supply it with
+`--as` consistently. Tell workers your exact, case-sensitive label, their
+label, task ID, paths, checks and authority to make private checkpoints.
 
 ```sh
 atc task add auth --owner W1 --collaborator W2 --path src/auth/
@@ -30,44 +23,79 @@ atc next
 atc board --once
 ```
 
-Use the returned IDs in place of 12 and 13 below. `--path` is a planning
-hint. Give each worker a distinct label. Ask them to use `atc-worker`,
-start their task, claim exact files before editing and checkpoint reviewed
-changes. Use `task note` for communication. `task ask` blocks everyone on
-the task until `task answer`. For a handoff, include the unfinished work,
-latest failure and next step. Released edits remain drafts.
+Use the actual returned IDs in place of 12 and 13. Planning paths grant
+no claims. Use the checkout root for file commands. File arguments
+resolve from the caller's directory, even when status shows root-relative
+paths. Split by reviewable outcome. For tightly coupled work, share
+a task with collaborators and divide exact files. Have workers use
+`atc-worker`, start in a standalone command, claim before editing and
+review `diff --mine` before saving. Follow progress with `atc board` in
+a separate terminal. Use `--once` for a snapshot.
+
+For a nonblocking message use `atc task note 12 "Review expiry" --to W1`.
+Ask workers to use `--to lead` for your default inbox. A note without
+`--to` reaches only other task members. Check `atc inbox` and acknowledge
+handled notices with `atc inbox --ack SEQ`. A `task ask` blocks everyone
+on that task until `task answer`. For a handoff, have the worker release
+claims and name any drafts, failing checks and next step. A replacement
+worker needs a fresh native client.
+
+## Inspect and restack
 
 ```sh
-atc task note 12 "Check the expiry boundary" --to W1
-atc diff --task 12 --live
-atc explain 12
+atc explain 13
+atc diff --task 13 --live
+atc diff --task 13
+atc review --task 13
 ```
 
-Inspect saved contributions after checkpointing. Check individual task
-tips as well as the integration. A combined pass can hide a missing
-dependency. If 13 needs 12, review `atc depends 13 12 --preview`. Apply
-only the exact reviewed plan, then recheck the affected stack.
-If a parent has moved, follow the preview suggested by ATC. A `--via`
-checkpoint is an intermediate step. Follow `follow_up` and check again.
-For a grouped `restack`, review every affected task in the preview.
-If the suggestion names multiple parents, keep them together in one
-preview and apply only after reviewing all the branches.
-For a summary of file paths and line counts use `atc diff --task 12 --stat`
-or `atc show 12.1 --stat`. Review the full diff before approving changes.
+Use `--live` for unsaved edits, including before the first checkpoint.
+The saved diff shows the task contribution relative to its parent.
+`--stat` summarizes scope. Review the whole patch before approval.
+Read-only Git inspection shows ordinary Git state.
+
+If task 13 needs the code from 12, put the child first. Planning
+prerequisites and code dependencies serve different purposes.
 
 ```sh
-atc diff --task 12
+atc depends 13 12 --preview --json
+atc depends 13 12 --apply PLAN
+```
+
+Inspect the preview before applying its **full** plan ID. If the parent
+advances, follow the suggested preview. For `restack`, name parent IDs
+and review all affected descendants together. Use `--via` only for the
+indicated intermediate checkpoint, then follow `follow_up`. A stale plan
+needs fresh review. Check each changed tip again.
+
+## Check the exact revisions
+
+Use profiles from `atc doctor`. A live `atc quick` includes concurrent edits.
+With `[checks.all]`, run
+
+```sh
 atc check all --each --wait
 atc check all --workspace --wait
 atc review
 ```
 
-For work in progress, `atc jobs` shows the running check first. Use
-`wait_request` with `atc wait REQUEST`. Use the request ID for `atc logs`
-and `atc receipt` too. Several requests can share a job.
+Check individual tips as well as the integration. A workspace pass can
+hide a missing dependency. Resolve claims, drafts and excluded edits,
+then run `atc check all --workspace --final`. It waits for completion.
+If only the final workspace result is needed, skip the ordinary workspace
+run. A final check does not mark an open task done.
 
-Use `atc check all --workspace --final` after claims and drafts are
-resolved. Report pinned revisions, exclusions and stale or invalid results
-separately. Keep human edits intact. Review restore, export and publication
-separately and act only with authorization. For continuous updates use
-`atc board` in its own terminal.
+Use the **request ID** with `atc wait REQUEST`, `atc logs REQUEST` and
+`atc receipt REQUEST`. A job can serve multiple requests. From `atc jobs`,
+use `wait_request` for active work. Confirm the selected revision,
+`input.final`, outcome, validity and current applicability. Report any
+exclusions or stale results separately.
+
+## Delivery
+
+Review restore, export and publication separately. Obtain authorization
+for the specific destination and remote branch. For Git LFS, check
+`git_lfs` and `policy_issue` in doctor, keep private media in backups and
+inspect `lfs_objects` in each plan. If `pre_push_may_upload_history` is true,
+review the hook and earlier public history. Upload can succeed even if a
+ref update fails. Inspect `atc recover --preview` before a new attempt.

@@ -139,6 +139,7 @@ type Task struct {
 	Checks        []string `json:"checks"`
 	Needs         []int    `json:"prerequisites,omitempty"`
 	Question      string   `json:"question,omitempty"`
+	AskedBy       string   `json:"asked_by,omitempty"`
 	Answer        string   `json:"answer,omitempty"`
 	Created       int64    `json:"created"`
 	Done          bool     `json:"done"`

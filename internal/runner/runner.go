@@ -274,7 +274,7 @@ func (j *job) execute(p Profile, prepare bool) error {
 	}
 	dir, err := workdir(j.repo, p.Cwd)
 	if err != nil {
-		return err
+		return fmt.Errorf("check cwd %q in the pinned checkout: %w", p.Cwd, err)
 	}
 	env, err := environment(j.req.Root, j.home, p.Env)
 	if err != nil {
@@ -289,7 +289,7 @@ func (j *job) execute(p Profile, prepare bool) error {
 		}
 		real, err := filepath.EvalSymlinks(path)
 		if err != nil {
-			return err
+			return commandLookupError(p.Command[0], fmt.Errorf("cannot resolve command %q in the pinned checkout. Check cwd and ensure the selected revision tracks the executable: %w", p.Command[0], err))
 		}
 		rel, err := filepath.Rel(j.repo, real)
 		if err != nil || !localPath(rel) || j.files[rel].Mode != "100755" {
@@ -339,14 +339,14 @@ func (j *job) execute(p Profile, prepare bool) error {
 		j.result.Outcome = "passed"
 		if result.ExitCode != 0 {
 			j.result.Outcome = "failed"
-			j.result.Diagnostic = fmt.Sprintf("check exited %d", result.ExitCode)
+			j.result.Diagnostic = exitDiagnostic("check", result.ExitCode, result.Signal)
 		}
 	}
 	if result.Orphans {
 		return errors.New("command left background processes running; descendants terminated")
 	}
 	if prepare && result.ExitCode != 0 {
-		return fmt.Errorf("installer exited %d", result.ExitCode)
+		return errors.New(exitDiagnostic("installer", result.ExitCode, result.Signal))
 	}
 	if j.log.err != nil {
 		return j.log.err

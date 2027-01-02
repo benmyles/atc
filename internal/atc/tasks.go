@@ -3,6 +3,7 @@ package atc
 import (
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -74,6 +75,37 @@ func (s *State) dependentCounts() map[int]int {
 }
 
 func (t *Task) questionOpen() bool { return t.Question != "" && t.Answer == "" }
+
+// Keep the owner first and notify a label only once, including on tasks
+// saved before repeated collaborators were normalized.
+func distinctLabels(except string, labels []string) []string {
+	seen := map[string]bool{"": true, except: true}
+	result := []string{}
+	for _, label := range labels {
+		if !seen[label] {
+			result = append(result, label)
+			seen[label] = true
+		}
+	}
+	return result
+}
+
+func (t *Task) recipients(except string, extra ...string) []string {
+	return distinctLabels(except, slices.Concat([]string{t.Owner}, t.Collaborators, extra))
+}
+
+// Even without an inbox recipient, retain the event for the project.
+func (a *App) taskEvent(tx *sql.Tx, action string, id int, detail string, recipients []string) error {
+	if len(recipients) == 0 {
+		return a.record(tx, action, id, detail)
+	}
+	for _, label := range recipients {
+		if err := a.event(tx, action, id, detail, label); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func questionGuidance(id int) string {
 	return fmt.Sprintf("Task %[1]d is blocked. Workers cannot start it, claim files, checkpoint or finish. "+
@@ -203,7 +235,7 @@ func (a *App) taskCommand(o options) (M, error) {
 			return nil, bad("supply nonempty UTF-8 text")
 		}
 		asking := o.pos[0] == "ask"
-		guidance := fmt.Sprintf("Question on task %d answered. Use atc explain %d to check for other blockers.", id, id)
+		guidance := fmt.Sprintf("Question on task %d answered. Use atc --as %s explain %d to check for other blockers.", id, a.worker, id)
 		if asking {
 			guidance = questionGuidance(id)
 		}
@@ -220,6 +252,7 @@ func (a *App) taskCommand(o options) (M, error) {
 					return conflict("the existing question cannot be replaced. %s", s.blocker(t))
 				}
 				t.Question = text
+				t.AskedBy = a.worker
 				t.Answer = ""
 				t.Done = false
 			} else {
@@ -229,7 +262,18 @@ func (a *App) taskCommand(o options) (M, error) {
 				t.Answer = text
 			}
 			s.Epoch++
-			return a.event(tx, o.pos[0], id, guidance, t.Owner)
+			// The author may be outside the team or have handed off
+			// the task. Older questions have no recorded author.
+			recipients := t.recipients(a.worker, t.AskedBy)
+			action := "answered"
+			if asking {
+				action = "opened"
+				if len(recipients) == 0 {
+					guidance += fmt.Sprintf(" No other assignees were notified. Request a decision with atc --as %s task note %d TEXT --to LABEL.", a.worker, id)
+				}
+			}
+			detail := fmt.Sprintf("Question %s on task %d. Review the current decision and blockers with atc explain %d.", action, id, id)
+			return a.taskEvent(tx, o.pos[0], id, detail, recipients)
 		})
 		if err != nil {
 			return nil, err
@@ -274,32 +318,34 @@ func (a *App) taskNote(o options) (M, error) {
 		if to != "" {
 			recipients = append(recipients, to)
 		} else {
-			seen := map[string]bool{"": true, a.worker: true}
-			for _, label := range slices.Concat([]string{t.Owner}, t.Collaborators) {
-				if !seen[label] {
-					recipients = append(recipients, label)
-					seen[label] = true
-				}
-			}
+			recipients = t.recipients(a.worker)
 		}
-		if len(recipients) == 0 {
-			return a.record(tx, "note", id, text)
-		}
-		for _, label := range recipients {
-			if err = a.event(tx, "note", id, text, label); err != nil {
-				return err
-			}
-		}
-		return nil
+		return a.taskEvent(tx, "note", id, text, recipients)
 	})
 	if err != nil {
 		return nil, err
 	}
+	result := M{"id": id, "worker": a.worker, "recipients": recipients}
 	summary := fmt.Sprintf("Task %d note sent to %s.\n", id, strings.Join(recipients, ", "))
-	if len(recipients) == 0 {
-		summary = fmt.Sprintf("Task %d note recorded in events. No other assignees. Use --to LABEL to notify a worker.\n", id)
+	var guidance string
+	switch {
+	case len(recipients) == 0:
+		summary = fmt.Sprintf("Task %d note recorded in events only.\n", id)
+		guidance = "No inbox received it. Without --to, only other assignees receive notes. Labels are case-sensitive."
+		if a.worker == "lead" {
+			guidance += fmt.Sprintf(" Notify a worker with atc --as lead task note %d TEXT --to LABEL.", id)
+		} else {
+			guidance += fmt.Sprintf(" To notify the default lead, use atc --as %s task note %d TEXT --to lead.", a.worker, id)
+		}
+	case to != "lead" && strings.EqualFold(to, "lead"):
+		guidance = fmt.Sprintf("Labels are case-sensitive. %s and lead have separate inboxes. To notify the default lead, use atc --as %s task note %d TEXT --to lead.", to, a.worker, id)
 	}
-	return M{"id": id, "worker": a.worker, "recipients": recipients, "_text": summary}, nil
+	if guidance != "" {
+		result["guidance"] = guidance
+		summary += guidance + "\n"
+	}
+	result["_text"] = summary
+	return result, nil
 }
 
 func (a *App) addTask(o options) (M, error) {
@@ -329,7 +375,10 @@ func (a *App) addTask(o options) (M, error) {
 		}
 	}
 	task := Task{Name: name, Owner: owner, Goal: first(o.get("goal"), name), Acceptance: o.get("acceptance"),
-		Collaborators: o.flags["collaborator"], Checks: checks, Created: now(), Question: o.get("question")}
+		Collaborators: distinctLabels(owner, o.flags["collaborator"]), Checks: checks, Created: now(), Question: o.get("question")}
+	if task.questionOpen() {
+		task.AskedBy = a.worker
+	}
 	for _, arg := range o.flags["path"] {
 		p, err := a.repo.PlanningPath(a.cwd, arg)
 		if err != nil {
@@ -362,7 +411,11 @@ func (a *App) addTask(o options) (M, error) {
 		task.ID = len(s.Tasks) + 1
 		s.Tasks[task.ID] = &task
 		s.Epoch++
-		return a.event(tx, "task", task.ID, "created "+task.Name, owner)
+		detail := fmt.Sprintf("Created task %d %q.", task.ID, task.Name)
+		if task.questionOpen() {
+			detail += fmt.Sprintf(" Open question. Review it with atc explain %d.", task.ID)
+		}
+		return a.taskEvent(tx, "task", task.ID, detail, task.recipients(""))
 	})
 	if err != nil {
 		return nil, err
@@ -394,12 +447,16 @@ func (s *State) switchBlocker(se *Session) string {
 func (a *App) start(id int, o options) (M, error) {
 	var task *Task
 	var session *Session
+	var reopened bool
 	var trusted, integration string
 	var last *Receipt
 	drafts := []Draft{}
 	claims := []string{}
 	err := a.change(func(tx *sql.Tx, s *State) error {
-		t, e := s.task(id)
+		if s.Tasks[id] == nil {
+			return bad("unknown task %d. Find your assignments with atc --as %s next --mine", id, a.worker)
+		}
+		t, e := s.activeTask(id)
 		if e != nil {
 			return e
 		}
@@ -408,10 +465,11 @@ func (a *App) start(id int, o options) (M, error) {
 		}
 		if t.Owner == "" {
 			t.Owner = a.worker
+			t.Collaborators = distinctLabels(a.worker, t.Collaborators)
 			s.Epoch++
 		}
 		if !t.allowed(a.worker) {
-			return conflict("task %d belongs to %s; request a handoff", id, t.Owner)
+			return conflict("task %d belongs to %s. Request a handoff with atc --as %s task note %d TEXT --to %s", id, t.Owner, a.worker, id, t.Owner)
 		}
 		if b := s.blocker(t); b != "" {
 			return conflict("%s", b)
@@ -443,6 +501,7 @@ func (a *App) start(id int, o options) (M, error) {
 		}
 		se.Heartbeat = now()
 		if t.Done {
+			reopened = true
 			t.Done = false
 			s.Epoch++
 		}
@@ -490,7 +549,10 @@ func (a *App) start(id int, o options) (M, error) {
 	}
 	cfg, err := runner.Load(a.repo.Root)
 	quick, issue := quickAvailability(cfg, trusted, err)
-	return startSummary(task, session, claims, drafts, last, quick, issue), nil
+	// Both paths are absolute and canonical after discovery. A location
+	// hint must never turn an already committed start into a failure.
+	subdir, _ := filepath.Rel(a.repo.Root, a.cwd)
+	return startSummary(task, session, claims, drafts, last, quick, issue, reopened, subdir), nil
 }
 func (a *App) assign(id int, to, note string, handoff bool) (M, error) {
 	if !safeLabel(to) {
@@ -509,6 +571,7 @@ func (a *App) assign(id int, to, note string, handoff bool) (M, error) {
 		// may already have started, claimed work or completed the task.
 		if !handoff && t.Owner == to {
 			m["task"] = t
+			m["_text"] = fmt.Sprintf("Task %d already belongs to %s. Assignment unchanged.\n", id, to)
 			return nil
 		}
 		if handoff {
@@ -517,11 +580,14 @@ func (a *App) assign(id int, to, note string, handoff bool) (M, error) {
 				return e
 			}
 			if se.Task != id || a.worker != t.Owner {
-				return conflict("only the current owner can hand off this task")
+				return conflict("only the active owner can hand off task %d. Review the assignment with atc --as %s explain %d", id, a.worker, id)
+			}
+			if to == a.worker {
+				return conflict("you already own task %d. Hand off to a different worker. To replace your own session, resolve active claims and use atc --as %s start %d --new from a fresh client", id, a.worker, id)
 			}
 		}
 		if s.editing(id) {
-			return conflict("release claims on task %d before handoff", id)
+			return conflict("release claims on task %d before changing owners. Inspect the whole team's claims with atc --as %s explain %d and ask each holder to finish or release their work", id, a.worker, id)
 		}
 		for worker, se := range s.Sessions {
 			if se.Task == id {
@@ -543,7 +609,22 @@ func (a *App) assign(id int, to, note string, handoff bool) (M, error) {
 		}
 		s.Epoch++
 		m["task"] = t
-		return a.event(tx, "handoff", id, fmt.Sprintf("Task %d from %s. Start it and re-read drafts before claiming with --review.", id, old), to)
+		m["_text"] = fmt.Sprintf("Task %d assigned to %s. A notice was sent to their inbox.\n", id, to)
+		detail := fmt.Sprintf("Task %d assigned to you", id)
+		if old != "" {
+			detail += " from " + old
+		}
+		if s.blocker(t) != "" {
+			detail += fmt.Sprintf(". Review blockers with atc --as %s explain %d.", to, id)
+		} else if blocked := s.switchBlocker(s.Sessions[to]); blocked != "" {
+			detail += ". " + blocked
+		} else {
+			detail += fmt.Sprintf(". Run atc --as %s start %d.", to, id)
+		}
+		if s.dirty(id) {
+			detail += " After starting, use read FILE once per path, then claim --review FILE... for the group."
+		}
+		return a.event(tx, "handoff", id, detail, to)
 	})
 	if err != nil {
 		return nil, err
@@ -562,13 +643,13 @@ func (a *App) done() (M, error) {
 		}
 		t := s.Tasks[se.Task]
 		if s.editing(t.ID) || s.dirty(t.ID) {
-			return conflict("resolve all claims and drafts on task %d before done", t.ID)
+			return conflict("resolve all claims and drafts on task %d before done. Review the whole task with atc --as %s explain %d. Checkpoint finished edits, release unused claims and coordinate remaining work with teammates", t.ID, a.worker, t.ID)
 		}
 		if b := s.blocker(t); b != "" {
 			return conflict("%s", b)
 		}
 		if t.Tip == "" {
-			return conflict("task %d has no checkpoint", t.ID)
+			return conflict("task %d has no checkpoint. Claim files with atc --as %s claim FILE... before editing, then review and checkpoint your changes. If no edits are needed, tell the lead", t.ID, a.worker)
 		}
 		m["id"] = t.ID
 		m["tip"] = t.Tip
@@ -641,14 +722,14 @@ func (a *App) events(o options) (M, error) {
 			if count, err := res.RowsAffected(); err != nil {
 				return err
 			} else if count != 1 {
-				return bad("no such notice in your inbox")
+				return bad("no notice %d for %s. Use the sequence number in atc --as %s inbox", seq, a.worker, a.worker)
 			}
 			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
-		return M{"acknowledged": seq}, nil
+		return M{"acknowledged": seq, "_text": fmt.Sprintf("Acknowledged notice %d for %s.\n", seq, a.worker)}, nil
 	}
 	query := "SELECT seq,at,worker,action,task,detail,recipient FROM events WHERE seq>?"
 	params := []any{after}
@@ -687,6 +768,13 @@ func (a *App) events(o options) (M, error) {
 	}
 	if more && o.cmd == "inbox" {
 		fmt.Fprintf(&b, "More unread messages. Continue with atc --as %s inbox --after %d\n", a.worker, after)
+	}
+	if len(events) == 0 && o.cmd == "inbox" {
+		fmt.Fprintf(&b, "No unread notices for %s", a.worker)
+		if after != 0 {
+			fmt.Fprintf(&b, " after sequence %d", after)
+		}
+		b.WriteString(".\n")
 	}
 	reply := M{"events": events, "after": after, "more": more, "_text": b.String()}
 	if more && o.cmd == "events" && !o.has("watch") {

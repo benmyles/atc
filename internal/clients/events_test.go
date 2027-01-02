@@ -247,14 +247,14 @@ func TestShell(t *testing.T) {
 		{"atc --as 'bad label' start 1", "", false},
 		{"atc --as W3 'invalid", "", false},
 	} {
-		if label, git, _ := inspectShell(tt.script, false); label != tt.label || git != tt.git {
+		if label, git, _, err := inspectShell(tt.script, false); err != nil || label != tt.label || git != tt.git {
 			t.Errorf("%q: %q %v", tt.script, label, git)
 		}
 	}
-	if label, git, _ := inspectShell(`& C:\tools\atc.exe --as W1 start 7`, true); label != "W1" || git {
+	if label, git, _, err := inspectShell(`& C:\tools\atc.exe --as W1 start 7`, true); err != nil || label != "W1" || git {
 		t.Fatal("PowerShell label")
 	}
-	if _, git, _ := inspectShell(`git.exe log`, true); git {
+	if _, git, _, err := inspectShell(`git.exe log`, true); err != nil || git {
 		t.Fatal("PowerShell Git")
 	}
 }
@@ -289,10 +289,10 @@ func TestDirectReplacementStart(t *testing.T) {
 			}
 		}
 	}
-	if _, _, newSession := inspectShell(`& C:\tools\atc.exe --as W1 start 7 --new`, true); !newSession {
+	if _, _, newSession, err := inspectShell(`& C:\tools\atc.exe --as W1 start 7 --new`, true); err != nil || !newSession {
 		t.Fatal("missing replacement for PowerShell")
 	}
-	if w, _, replace := inspectShell(`& C:\tools\atc.exe start 7 --as W1 --new`, true); w != "W1" || !replace {
+	if w, _, replace, err := inspectShell(`& C:\tools\atc.exe start 7 --as W1 --new`, true); err != nil || w != "W1" || !replace {
 		t.Fatal("missed a trailing worker option in PowerShell")
 	}
 }
@@ -352,7 +352,7 @@ func TestReadOnlyGitCommands(t *testing.T) {
 		"git symbolic-ref --short HEAD", "git diff -- --output", "git hash-object --stdin", "git grep foo",
 		"git merge-base --is-ancestor HEAD main", "command git check-attr filter -- a", "git for-each-ref refs/heads",
 	} {
-		if _, blocked, _ := inspectShell(command, false); blocked {
+		if _, blocked, _, err := inspectShell(command, false); err != nil || blocked {
 			t.Errorf("denied %q", command)
 		}
 	}
@@ -366,7 +366,7 @@ func TestReadOnlyGitCommands(t *testing.T) {
 		"git lfs install", "git lfs track '*.bin'", "git lfs pull", "git-lfs push origin main", "git lfs lock asset",
 		"git status; atc --as W start 3; git reset",
 	} {
-		if _, blocked, _ := inspectShell(command, false); !blocked {
+		if _, blocked, _, err := inspectShell(command, false); err != nil || !blocked {
 			t.Errorf("allowed %q", command)
 		}
 	}
@@ -374,7 +374,7 @@ func TestReadOnlyGitCommands(t *testing.T) {
 		`& C:\tools\git.exe -C repo status`: false, "git diff | Out-String": false, "git.exe status; git.exe push": true,
 		"git lfs ls-files": false, "git lfs fetch": true, "git add file": true,
 	} {
-		if _, blocked, _ := inspectShell(command, true); blocked != want {
+		if _, blocked, _, err := inspectShell(command, true); err != nil || blocked != want {
 			t.Errorf("PowerShell: %q", command)
 		}
 	}

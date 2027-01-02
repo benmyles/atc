@@ -60,6 +60,11 @@ func (g git) run(input string, args ...string) (string, error) {
 	cmd.Env = append(cmd.Env, "LC_ALL=C", "PWD="+string(g), "GIT_OPTIONAL_LOCKS=0",
 		"GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_NO_LAZY_FETCH=1",
 		"GIT_LITERAL_PATHSPECS=1")
+	if args[0] == "read-tree" {
+		// A cache check cannot prevent a concurrent prune. Keep local
+		// exports offline and expand the retained payloads ourselves.
+		cmd.Env = append(cmd.Env, "GIT_LFS_SKIP_SMUDGE=1")
+	}
 	var out output
 	cmd.Stdin = strings.NewReader(input)
 	cmd.Stdout = &out
@@ -103,7 +108,7 @@ func checkLFSPolicy(cfg string) error {
 		default:
 			if strings.HasPrefix(key, "lfs.extension.") &&
 				(strings.HasSuffix(key, ".clean") || strings.HasSuffix(key, ".smudge")) {
-				return errors.New("Git LFS extension transforms require separate review")
+				return errors.New("unsupported Git LFS extension transform. Review the lfs.extension settings with the operator before delivery")
 			}
 		}
 	}

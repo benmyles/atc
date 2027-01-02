@@ -259,7 +259,7 @@ func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Captured
 	return moves, sourcesAtBaseline
 }
 
-func (s *State) checkMoveClaim(d *Draft, captured map[string]gitstore.Captured) error {
+func (s *State) checkMoveClaim(d *Draft, captured map[string]gitstore.Captured, worker string) error {
 	m := d.Move
 	if m == nil {
 		return nil
@@ -273,9 +273,13 @@ func (s *State) checkMoveClaim(d *Draft, captured map[string]gitstore.Captured) 
 	_, hasFrom := captured[m.From]
 	_, hasTo := captured[m.To]
 	if !hasFrom || !hasTo {
-		return conflict("draft move needs review of both %q and %q. Read each file and use claim --review with both paths together", m.From, m.To)
+		return conflict("draft move needs review of both %q and %q. Run atc --as %s read -- FILE for each path, even an absent source. Inspect both and reclaim together with atc --as %s claim --review -- SOURCE DESTINATION", m.From, m.To, worker, worker)
 	}
 	return nil
+}
+
+func (m *draftMove) partialCheckpoint() error {
+	return conflict("moved draft needs both paths. Include %q and %q in the checkpoint. If the destination is back at its baseline, review and release both paths together before reclaiming the remaining edits", m.From, m.To)
 }
 
 // Both draft records and both fresh reads were checked before installing
@@ -434,10 +438,9 @@ func (s *State) groupInterruptedMoves(scope []*Claim, live map[string]gitstore.C
 	}
 }
 
-// Called after per-file ownership and fresh reads have been checked.
-// Rebind only proven sources whose bytes still occur at a reviewed
-// destination. The worker can then explicitly select a pair as before.
-func (s *State) reviewMoveGroups(live map[string]gitstore.Captured) (map[string][]draftOrigin, error) {
+// Report incomplete groups before requesting fresh reads. The caller
+// checks all outstanding reviews before rebinding any source.
+func (s *State) reviewMoveGroups(live map[string]gitstore.Captured, worker string) (map[string][]draftOrigin, error) {
 	groups := map[int64]bool{}
 	for path := range live {
 		if d := s.Drafts[path]; d != nil && d.MoveGroup != 0 {
@@ -449,6 +452,9 @@ func (s *State) reviewMoveGroups(live map[string]gitstore.Captured) (map[string]
 	}
 	for path, c := range s.Claims {
 		if groups[c.MoveGroup] {
+			if c.Worker == worker {
+				return nil, conflict("interrupted move group %d still has your active claim on %q. Preserve the edits and release the remaining claims in that group with atc --as %s release -- FILE... Then read and reclaim all paths together with claim --review", c.MoveGroup, path, worker)
+			}
 			return nil, conflict("interrupted move group %d still has an active claim on %q. Ask %s to release it, then read and reclaim all paths together", c.MoveGroup, path, c.Worker)
 		}
 	}
@@ -463,7 +469,14 @@ func (s *State) reviewMoveGroups(live map[string]gitstore.Captured) (map[string]
 		}
 		entry, ok := live[path]
 		if !ok {
-			return nil, conflict("interrupted move group %d needs every path, including %q. Inspect atc explain %d, read each file and use claim --review for the whole group", d.MoveGroup, path, d.Task)
+			var paths []string
+			for p, member := range s.Drafts {
+				if member.MoveGroup == d.MoveGroup {
+					paths = append(paths, p)
+				}
+			}
+			slices.Sort(paths)
+			return nil, conflict("interrupted move group %d needs all paths %q. Run atc --as %s read -- FILE for each, including absent files. Review the group and reclaim together with atc --as %s claim --review -- FILE...", d.MoveGroup, paths, worker, worker)
 		}
 		if entry.OID == d.Observed.OID && entry.OID != d.Baseline.OID {
 			if entry.Pointer {

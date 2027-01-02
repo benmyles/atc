@@ -55,7 +55,9 @@ approval boundaries. Use the index's rules for staged status. Preserve
 the live and retained interpretations when a new filter could make
 different bytes compare equal. Match possible moves across the filter
 boundary using both blob IDs when available. Verify a pointer's media
-before using its expanded identity as evidence.
+before using its expanded identity as evidence. Recheck the tracking
+rules at claim and release. Before offering a checkpoint plan, validate
+the selected projection against the task and the composed integration.
 
 A per-pin list under `objects.git/atc-lfs-index` caches only the derived
 set of payloads. Its checksum covers the version, commit and contents.
@@ -176,3 +178,15 @@ Reserve one reviewed operation. Repeat the replay, compare the resulting trees w
 If history integration would change live files, stop normal publication and require reconciliation. A preview includes affected paths, current bytes, expected target and outstanding drafts. Apply only with permission, no conflicting leases and matching preconditions. Journal any authorized writes. A restore appends a new checkpoint and uses the same safeguards. Never discard an unclaimed human edit to recover a clean workspace.
 
 For export, use a separate ordinary checkout based on the approved destination. Recreate the reviewed task or stack there, honour applicable hooks, signing and repository policy, and compare the output with the approved scope and contents. Reverify the exact export when its identity changes. Keep the branch local until authorized to publish. Never publish private integration commits, hidden pins or unrelated drafts. A changed remote target or changed candidate invalidates prior approval. Reconcile the live base after landing as a distinct operation.
+
+Check local and advertised remote branch names for parent and child
+conflicts before worktree creation and publication respectively. A later
+race can still reject the update after an LFS upload. Never retry an
+unconfirmed push solely because the branch has the old value.
+
+Keep export local. Suppress LFS downloads during `read-tree` and check
+the ordinary media cache before an index refresh can write it. A
+`post-index-change` callback may see pointers during that update. Use
+the retained media to expand files before `post-checkout` and commit
+hooks. Verify the resulting tree, worktree contents and cache against
+the approved export.

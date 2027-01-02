@@ -31,6 +31,7 @@ type invocation struct {
 
 type execution struct {
 	ExitCode int
+	Signal   syscall.Signal
 	// Positive confirmation that no project process was started. A
 	// missing supervisor report must never be interpreted as this case.
 	NotStarted bool
@@ -149,6 +150,9 @@ func supervise(spec invocation, stop *os.File) execution {
 	}
 	if cmd.ProcessState != nil {
 		r.ExitCode = cmd.ProcessState.ExitCode()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			r.Signal = status.Signal()
+		}
 		r.ElapsedCPU = (cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()).Milliseconds()
 		r.PeakKB = cmd.ProcessState.SysUsage().(*syscall.Rusage).Maxrss
 	}
@@ -352,15 +356,26 @@ func readSupervisorReport(r io.Reader) (execution, error) {
 	if err := json.Unmarshal(data, &reported); err != nil {
 		return unknown, err
 	}
-	if reported.ExitCode < -1 || reported.NotStarted && (reported.Error == "" || reported.ExitCode != -1) {
+	if reported.ExitCode < -1 || reported.NotStarted && (reported.Error == "" || reported.ExitCode != -1) ||
+		reported.Signal < 0 || reported.Signal != 0 && (reported.NotStarted || reported.ExitCode != -1) {
 		return unknown, errors.New("incomplete or inconsistent process status")
 	}
 	return reported, nil
 }
 
-type CommandError struct{ ExitCode int }
+type CommandError struct {
+	ExitCode int
+	Signal   syscall.Signal
+}
 
-func (e *CommandError) Error() string { return fmt.Sprintf("quick command exited %d", e.ExitCode) }
+func exitDiagnostic(command string, code int, signal syscall.Signal) string {
+	if signal != 0 {
+		return fmt.Sprintf("%s terminated by signal %d (%s)", command, signal, signal)
+	}
+	return fmt.Sprintf("%s exited %d", command, code)
+}
+
+func (e *CommandError) Error() string { return exitDiagnostic("quick command", e.ExitCode, e.Signal) }
 
 // CheckQuick inspects the configured live command without running any
 // project code. Quick resolves it again when the worker actually runs it.
@@ -375,14 +390,17 @@ func quickCommand(root string, p Profile) (string, string, error) {
 	}
 	dir, err := workdir(root, p.Cwd)
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("check [quick] cwd %q in the live checkout: %w", p.Cwd, err)
 	}
 	path := p.Command[0]
 	if !filepath.IsAbs(path) && strings.Contains(path, "/") {
 		path = filepath.Join(dir, path)
 	}
 	path, err = exec.LookPath(path)
-	return dir, path, err
+	if err != nil {
+		return "", "", commandLookupError(p.Command[0], err)
+	}
+	return dir, path, nil
 }
 
 // Quick deliberately uses the development environment. It makes no receipt,
@@ -408,7 +426,7 @@ func Quick(ctx context.Context, root string, cfg Config, stdout, stderr io.Write
 		return errors.New("quick command left background processes running")
 	}
 	if result.ExitCode != 0 {
-		return &CommandError{result.ExitCode}
+		return &CommandError{ExitCode: result.ExitCode, Signal: result.Signal}
 	}
 	return nil
 }

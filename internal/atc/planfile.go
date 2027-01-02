@@ -27,7 +27,7 @@ func reviewedPlan(value string) (string, error) {
 	}
 	path, file := strings.CutPrefix(value, "@")
 	if !file || path == "" {
-		return "", bad("--apply requires the full 64 lowercase hexadecimal characters from the reviewed preview's top-level plan, or @FILE for that saved preview")
+		return "", bad("--apply requires the full 64 lowercase hexadecimal characters from the reviewed preview's top-level plan. Received %d characters. For a saved --preview --json file, put @ before the path with --apply @FILE", utf8.RuneCountInString(value))
 	}
 	raw, err := readPreview(path)
 	if err != nil {
@@ -51,8 +51,11 @@ func readPreview(path string) ([]byte, error) {
 		before.Nlink != 1 || before.Uid != uint32(os.Geteuid()) || before.Mode&0022 != 0 {
 		return nil, bad("--apply @FILE requires a regular file owned by you, with one link and no group or world write permission")
 	}
-	if before.Size <= 0 || before.Size > maxPreviewBytes {
-		return nil, bad("--apply @FILE requires a nonempty preview of at most 8 MiB")
+	if before.Size <= 0 {
+		return nil, bad("--apply @FILE received an empty file. Save and review a successful --preview --json outside the checkout")
+	}
+	if before.Size > maxPreviewBytes {
+		return nil, bad("--apply @FILE accepts at most 8 MiB. After reviewing the full preview, use --apply with its 64-character top-level plan ID")
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxPreviewBytes+1))
 	if err != nil || int64(len(raw)) != before.Size || unix.Lstat(path, &after) != nil ||

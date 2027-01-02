@@ -1,83 +1,114 @@
 ---
 name: atc-worker
-description: Edit, verify, checkpoint or hand off an assigned ATC task in a shared checkout.
+description: Work on an assigned ATC task in a shared Git checkout. Use for claims, edits, draft handoffs, checkpoints and task checks.
 ---
 
-# Working on one ATC task
+# Work on an ATC task
 
-Use `atc` for ownership, private history, changes and recovery.
-Shell hooks permit common read-only Git commands where project rules
-allow them. Ordinary Git cannot show your private checkpoints.
-Edit the live files with normal tools. Replace W1 and 12 with
-your label and task ID. Start in a standalone command so the client can
-bind your session. Keep the literal label on subsequent commands.
-Use `atc --as W1 next --mine` for your next step.
+Use ATC for coordination and version control. Ordinary Git inspection
+cannot show private checkpoints. Replace `W1` and `12` with
+your exact worker label and task ID. Labels are case-sensitive. Keep the
+same literal `--as W1` on every call.
+
+## Start and inspect
+
+Run `atc --as W1 start 12` **by itself** before editing. If you lack an
+assignment, inspect `atc --as W1 next --mine` and ask the lead. A stopped
+or replaced native client needs a fresh session. For a deliberate takeover
+use `start 12 --new` as the fresh client's first labeled command, after
+the old worker releases its claims.
 
 ```sh
-atc --as W1 start 12
 atc --as W1 inbox
-atc --as W1 read src/session.ts
-atc --as W1 claim src/session.ts test/session.test.ts
+atc --as W1 status --mine
 ```
 
-Claim exact files together before edits, including new files, generator
-outputs and both ends of moves. Directory hints on a task grant no claims.
-Put `--` before filenames starting with a dash, after all options.
-The claim reply gives your lease duration. Use `atc --as W1 renew` before
-expiry during long edits. Use `atc --as W1 status --mine` to check time left.
-If a file is busy, leave it alone. Use `atc --as W1 task note 12 "Ready"`
-for updates or questions. Add `--to W2` for one worker. `task ask` pauses
-the whole task until someone answers.
-If `inbox --json` returns `more`, continue with `inbox --after SEQ`
-using the returned `after`. Use `inbox --ack SEQ` for a handled notice.
+**Send updates to the intended inbox.** For the default lead use
+`atc --as W1 task note 12 "Ready for review" --to lead`. Use the exact
+assigned label if different. Without `--to`, only other task members
+receive the note. A solo task can record it with no recipients.
+Check the confirmation. Use `task ask` only to block everyone on the task
+until an answer. Acknowledge a handled notice with `inbox --ack SEQ`.
+If `inbox --json` has `more`, pass its `after` value to `inbox --after SEQ`.
 
-For Git LFS, edit the expanded asset. A small text pointer may mean the
-payload still needs to be fetched. Check with the lead before replacing
-it. Use `git lfs ls-files` for inspection. Claim tracking rules and every
-file being converted together. If a conversion would keep the same blob
-and mode, preserve your work and ask the lead to review the base.
-`atc diff` shows pointers. Review the asset itself and its SHA-256 and
-size. Above 64 MiB, `atc read` records the version and returns a pointer
-or `content_omitted` with LFS metadata in JSON.
+## Claim before editing
 
-On a stale read, use `atc --as W1 read FILE` on each changed path. Review
-the current bytes, then retry the whole claim group before editing.
-For an unclaimed edit, preserve it and tell the lead. `claim --review`
-applies to a known draft on your task.
+Run file commands from the checkout root to use paths exactly as shown.
+Inside `src/`, pass `a.ts` for a displayed `src/a.ts`. File arguments are
+relative to your current directory. Check the paths ATC actually claimed.
 
-Use `atc --as W1 quick` for live feedback. It sees concurrent edits.
-Choose a `[checks.NAME]` profile for pinned verification.
-If `start` reports `quick_issue`, resolve the missing tool or directory first.
-Use `diff --mine --stat` to check scope without printing source.
-Review just your changes, then checkpoint with local authorization.
+Claim exact files together, including new files and both ends of moves.
+Planning paths grant no ownership. Put `--` before names beginning with
+a dash. For ordinary work use `atc --as W1 claim src/a.ts test/a.ts`.
+
+For a handoff, read **one path per command**, review the bytes, then reclaim
+the whole group **in one command**. For a moved draft, include the absent
+source, even when only the destination appears in the diff.
+
+```sh
+atc --as W1 read old.txt
+atc --as W1 read new.txt
+atc --as W1 claim --review old.txt new.txt
+```
+
+On a stale read, re-read each changed path separately and retry the whole
+claim. Use `--review` only for a known draft on your task. If a move group
+still has active claims from an interrupted edit, release your remaining
+claims in that group before reviewing it. Leave busy files and unclaimed
+edits intact. Notify the lead.
+Check the lease in `status --mine` and run `atc --as W1 renew` before expiry.
+
+For Git LFS, edit the expanded asset. Check with the lead before replacing
+a pointer. Claim the rules and all conversions together. A conversion that
+keeps the same Git blob and mode needs separate base review. Inspect the
+asset and the pointer SHA-256 and size in the diff. Above 64 MiB, `read`
+can report `content_omitted` and LFS metadata in JSON.
+
+## Review and save
 
 ```sh
 atc --as W1 quick
 atc --as W1 diff --mine
-atc --as W1 checkpoint src/session.ts test/session.test.ts -m "Reject expired sessions"
+atc --as W1 checkpoint src/a.ts test/a.ts -m "Handle empty titles"
 atc --as W1 status --mine
 ```
 
-For two-step approval, use the same paths on both calls. Save and review
-`checkpoint FILE... --preview --json` outside the checkout. Use
-`checkpoint FILE... -m "Message" --apply @/absolute/path/to/preview.json`
-for that exact reviewed file, even from a fresh shell. If it goes stale,
-inspect the diff again. Run `atc help checkpoint` for details.
+Use `quick` if configured. It sees concurrent edits. Preserve diagnostics
+and notify the owner of an unrelated failure. Review the full diff.
+Use the single checkpoint command when locally authorized. Select both
+paths for a move. Included claims are released automatically. Reclaim
+before further edits. Releasing unsaved changes leaves drafts.
 
-Checkpoint releases included files. Claim them again before new edits.
-Before changing tasks, finish running tools and use `release` for
-remaining claims. Released changes are drafts.
-After handoff or interruption, read each draft with
-`atc --as W1 read FILE`, then `atc --as W1 claim --review FILE...`.
-For a moved draft, read both names, even an absent source. Reclaim both
-in one command. Include both when checkpointing or releasing, even if
-`diff --mine` shows just the destination.
-For a numbered move group, release any remaining claims in that group
-first. Read every path and reclaim the whole group together. Select
-the intended pair explicitly in your checkpoint.
-Preserve human edits and report unclear ownership to the lead.
+**If the assignment requires two-step approval**, skip the single save
+above. Use the same paths and working directory both times. Save the JSON
+outside the checkout where it persists across calls.
+For example, in one shell call run
 
-When the entire task is complete and has no outstanding edits, use
-`atc --as W1 done`. On a shared task, coordinate completion with the owner.
-Report your checkpoint, feedback and remaining gaps. Leave export and
-publication to the lead and user.
+```sh
+plan=$(mktemp /tmp/atc-plan.XXXXXXXX) &&
+atc --as W1 checkpoint src/a.ts --preview --json > "$plan" &&
+printf '%s\n' "$plan" && cat "$plan"
+```
+
+Inspect the complete plan. In a separate call replace `FILE` with the
+printed absolute path, keeping the `@` prefix.
+
+```sh
+atc --as W1 checkpoint src/a.ts -m "Handle empty titles" --apply @FILE
+```
+
+A stale plan needs a new diff and preview. Never shorten an approval ID.
+
+## Verify and finish
+
+Use `atc --as W1 check all --task 12 --wait` to check the saved task
+when `[checks.all]` exists. For a failed check use `logs REQUEST` and
+`receipt REQUEST`. Use the request ID, even when several requests share a
+job. A silent check can have an empty log. The receipt shows the outcome,
+input validity and whether it still applies.
+
+When the whole task is finished and its claims and drafts are resolved,
+coordinate with any collaborators and run `atc --as W1 done` without an ID.
+Completion still leaves review to the lead. Report the checkpoint,
+check request, result and gaps. Leave export and publication to the lead
+and user.

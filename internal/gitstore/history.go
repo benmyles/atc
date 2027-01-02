@@ -321,7 +321,7 @@ func (r *Repo) orderedSelection(selection map[string]Captured, preview bool) ([]
 				return nil, fmt.Errorf("capture too large for %q", path)
 			}
 			if c.LFS != nil && (!c.LFS.valid() || !bytes.Equal(c.Data, c.LFS.pointer())) {
-				return nil, fmt.Errorf("Git LFS pointer differs from reviewed object for %q", path)
+				return nil, fmt.Errorf("captured Git LFS pointer differs from reviewed object for %q", path)
 			}
 			oid, err := blobID(r.Format, c.Data)
 			if err != nil || oid != c.OID {

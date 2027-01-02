@@ -154,3 +154,57 @@ exec '%[1]s' "$@"
 	}
 	p.preserved()
 }
+
+func TestExportDoesNotFetchMissingMediaDuringCheckout(t *testing.T) {
+	for _, phase := range []string{"base", "step"} {
+		t.Run(phase, func(t *testing.T) {
+			p := lfsProject(t)
+			remote := p.remote("origin")
+			data := "base media\n"
+			if phase == "step" {
+				data = "new media\n"
+				write(t, filepath.Join(p.Root, "art.bin"), data, 0644)
+				p.Steps = nil
+				p.step(13, "New art", "art.bin")
+			}
+			write(t, mediaPath(remote, data), data, 0644)
+			p.hook("post-checkout", "grep -qx 'base media' art.bin")
+			name := mediaPath(p.repo.CommonDir, data)
+			original, err := exec.LookPath("git")
+			must(t, err)
+			bin := filepath.Join(p.dir, "bin")
+			// Remove one reviewed object after ATC's last preflight but
+			// before Git's smudge filter could fetch it from the remote.
+			write(t, filepath.Join(bin, "git"), fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+    if [ "$arg" = read-tree ] && [ "$PWD" = '%[1]s' ]; then
+        phase=base
+        if [ -f art.bin ]; then phase=step; fi
+        if [ "$phase" = '%[2]s' ] && [ -f '%[3]s' ]; then
+            mv '%[3]s' "$HOME/displaced" || exit 3
+        fi
+    fi
+done
+exec '%[4]s' "$@"
+`, p.Destination, phase, name, original), 0755)
+			path := os.Getenv("PATH")
+			t.Setenv("PATH", bin+":"+path)
+			if _, err = Export(p.ExportSpec, p.preview().ID); err == nil || errors.Is(err, ErrExportUncertain) {
+				t.Errorf("expected refusal before attaching a branch: %v", err)
+			}
+			if _, err := os.Stat(name); !os.IsNotExist(err) {
+				t.Error("checkout restored media from the remote")
+			}
+			if string(read(t, filepath.Join(p.dir, "displaced"))) != data {
+				t.Fatal("missed the checkout race")
+			}
+			if got := gitOK(t, p.Root, "for-each-ref", "refs/heads/"+p.Branch); got != "" {
+				t.Fatal("attached a branch despite missing media")
+			}
+			t.Setenv("PATH", path)
+			p.Destination += "-fresh"
+			p.export()
+			p.preserved()
+		})
+	}
+}

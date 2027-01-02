@@ -1,6 +1,7 @@
 package clients
 
 import (
+	"errors"
 	"path"
 	"regexp"
 	"strconv"
@@ -10,35 +11,27 @@ import (
 )
 
 var (
-	labelRE   = regexp.MustCompile(`^[a-zA-Z0-9_./:@+][a-zA-Z0-9_./:@+-]{0,149}$`)
-	psATC     = regexp.MustCompile(`(?i)^[ \t]*(?:&[ \t]+)?(?:[^ \t"'\n]*[/\\])?atc(?:\.exe)?[ \t]+--as(?:[ \t]+|=)([^\s;|&]+)[ \t]+`)
-	psLiteral = regexp.MustCompile(`(?i)^[ \t]*(?:&[ \t]+)?(?:[^ \t"'\n]*[/\\])?atc(?:\.exe)?[ \t]+([a-z0-9_./:@+= \t-]+)$`)
-	psToken   = regexp.MustCompile(`(?:[^\s"';|&]+|"[^"]*"|'[^']*')+|[;|&\n]`)
+	labelRE = regexp.MustCompile(`^[a-zA-Z0-9_./:@+][a-zA-Z0-9_./:@+-]{0,149}$`)
+	// A quote in a line comment cannot continue onto the next command.
+	psToken = regexp.MustCompile(`#[^\n]*|(?:[^\s"';|&]+|"[^"]*"|'[^']*')+|[;|&\n]`)
 )
 
 // A cooperative check for recognizable direct Git commands, not a shell
 // sandbox. Never expand variables, evaluate scripts or log the original text.
-func inspectShell(command string, powerShell bool) (label string, git, replace bool) {
+func inspectShell(command string, powerShell bool) (label string, git, replace bool, err error) {
+	var calls shellCalls
 	if powerShell {
-		if blockedPowerShellGit(command) {
-			return "", true, false
+		if calls.scanPowerShell(command) {
+			return "", true, false, nil
 		}
-		if m := psLiteral.FindStringSubmatch(command); m != nil {
-			if name, fresh := startBinding(strings.Fields(m[1])); name != "" {
-				return name, false, fresh
-			}
-		}
-		if m := psATC.FindStringSubmatch(command); m != nil && labelRE.MatchString(m[1]) {
-			return m[1], false, false
-		}
-		return "", false, false
+		return calls.result()
 	}
 	if len(command) > 256<<10 || !(strings.Contains(command, "git") || strings.Contains(command, "atc")) {
-		return "", false, false
+		return "", false, false, nil
 	}
 	script, err := syntax.NewParser().Parse(strings.NewReader(command), "")
 	if err != nil {
-		return "", false, false
+		return "", false, false, nil
 	}
 	syntax.Walk(script, func(n syntax.Node) bool {
 		call, ok := n.(*syntax.CallExpr)
@@ -48,25 +41,116 @@ func inspectShell(command string, powerShell bool) (label string, git, replace b
 		return !git
 	})
 	if git {
-		return "", true, false
+		return "", true, false, nil
 	}
 	// Binding is stricter. Ignore declarations of functions, shell examples,
 	// nested scripts, conditionals, command substitutions and here-doc bodies.
 	for _, stmt := range script.Stmts {
-		name, _, replace := binding(stmt)
-		if name != "" {
-			return name, false, replace
-		}
+		calls.scanStatement(stmt)
 	}
-	return "", false, false
+	return calls.result()
 }
 
-// Keep quoted PowerShell arguments together, including a command path
-// following the call operator (&). Never evaluate a script or expression.
-func blockedPowerShellGit(command string) bool {
+// A single native tool call can establish only one worker binding. A
+// preliminary inspection must not hide a later replacement or select a
+// worker on behalf of a lead inspecting several labels.
+type shellCalls struct {
+	worker, inspected string
+	replace, several  bool
+	err               error
+}
+
+func (c *shellCalls) result() (string, bool, bool, error) {
+	if c.err != nil {
+		return "", false, false, c.err
+	}
+	if c.worker == "" && !c.several {
+		return c.inspected, false, false, nil
+	}
+	return c.worker, false, c.replace, nil
+}
+
+func (c *shellCalls) atc(args []string) {
+	label, replace := startBinding(args)
+	if label == "" {
+		var inspection bool
+		label, inspection = prefixBinding(args)
+		if label == "" {
+			return
+		}
+		if inspection {
+			if c.inspected != "" && c.inspected != label {
+				c.several = true
+			}
+			c.inspected = label
+			return
+		}
+	}
+	switch {
+	case c.worker != "" && c.worker != label:
+		c.err = errors.New("multiple worker labels in one shell call. Use separate clients for different workers")
+	case c.worker != "" && (c.replace || replace):
+		c.err = errors.New("run atc --as WORKER start TASK --new in a separate shell call before other worker actions")
+	default:
+		c.worker, c.replace = label, replace
+	}
+}
+
+// Only a global prefix can bind a non-start command. Stop at the command
+// name to avoid mistaking a message, filename or forwarded flag for a label.
+func prefixBinding(args []string) (string, bool) {
+	var label string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		flag, value, has := strings.Cut(arg, "=")
+		switch flag {
+		case "--json":
+			continue
+		case "--as", "--session":
+			if !has {
+				i++
+				if i == len(args) {
+					return "", false
+				}
+				value = args[i]
+			}
+			if flag == "--as" {
+				if label != "" || !labelRE.MatchString(value) {
+					return "", false
+				}
+				label = value
+			}
+		default:
+			switch arg {
+			case "status", "board", "next", "explain", "review", "doctor", "help", "version", "hooks", "diff", "history", "show", "jobs", "logs", "receipt", "events":
+				return label, true
+			case "task":
+				return label, i+1 < len(args) && args[i+1] == "list"
+			case "inbox":
+				for _, v := range args[i+1:] {
+					if v == "" || v == "--ack" || strings.HasPrefix(v, "--ack=") {
+						return label, false
+					}
+				}
+				return label, true
+			}
+			// A tracked read records a version for this worker.
+			return label, false
+		}
+	}
+	return "", false
+}
+
+// Collect direct ATC calls and report any blocked Git command. Keep quoted
+// PowerShell arguments together, including paths after the call operator (&).
+func (c *shellCalls) scanPowerShell(command string) bool {
+	var invoke bool
 	var name string
 	var args []string
 	blocked := func() bool {
+		if name == "atc" {
+			c.atc(args)
+		}
 		return (name == "git" || name == "git-lfs") && !readOnly(name, args)
 	}
 	for {
@@ -76,10 +160,14 @@ func blockedPowerShellGit(command string) bool {
 		}
 		word := command[pos[0]:pos[1]]
 		command = command[pos[1]:]
+		if strings.HasPrefix(word, "#") {
+			continue
+		}
 		if len(word) == 1 && strings.ContainsAny(word, ";|&\n") {
 			if blocked() {
 				return true
 			}
+			invoke = word == "&"
 			name, args = "", args[:0]
 			continue
 		}
@@ -87,7 +175,10 @@ func blockedPowerShellGit(command string) bool {
 		if name == "" {
 			base := path.Base(strings.ReplaceAll(arg, `\`, "/"))
 			name = strings.TrimSuffix(strings.ToLower(base), ".exe")
-		} else if name == "git" || name == "git-lfs" {
+			if name == "atc" && !invoke && (word[0] == '\'' || word[0] == '"') {
+				name = "literal" // A quoted path alone is a string.
+			}
+		} else if name == "git" || name == "git-lfs" || name == "atc" {
 			if word[0] != '\'' && strings.HasPrefix(arg, "$") {
 				arg = "" // Unknown value, as for a Bash expansion.
 			}
@@ -201,61 +292,35 @@ func blockedGit(args []*syntax.Word) bool {
 	return false
 }
 
-func binding(stmt *syntax.Stmt) (label string, setup, replace bool) {
+// Return true for direct ATC calls and simple setup commands that may
+// precede another direct call in an && chain.
+func (c *shellCalls) scanStatement(stmt *syntax.Stmt) bool {
 	if stmt.Background || stmt.Negated {
-		return "", false, false
+		return false
 	}
 	switch cmd := stmt.Cmd.(type) {
 	case *syntax.BinaryCmd:
-		label, setup, replace = binding(cmd.X)
-		if setup && cmd.Op == syntax.AndStmt {
-			return binding(cmd.Y)
-		}
-		return label, false, replace
+		return c.scanStatement(cmd.X) && cmd.Op == syntax.AndStmt && c.scanStatement(cmd.Y)
 	case *syntax.DeclClause:
-		return "", cmd.Variant.Value == "export", false
+		return cmd.Variant.Value == "export"
 	case *syntax.CallExpr:
 		args := cmd.Args
 		if len(args) == 0 {
-			return "", true, false // assignments
+			return true // assignments
 		}
 		switch path.Base(literal(args[0])) {
 		case "set", "cd", "cat", "pwd":
-			return "", true, false
+			return true
 		case "atc":
 			words := make([]string, len(args)-1)
 			for i, w := range args[1:] {
 				words[i] = literal(w)
 			}
-			if name, fresh := startBinding(words); name != "" {
-				return name, false, fresh
-			}
-			// Other commands only bind via the global prefix. A message or
-			// filename containing "--as" must never establish an identity.
-			for i := 1; i < len(args)-1; i++ {
-				arg := literal(args[i])
-				switch {
-				case arg == "--json", strings.HasPrefix(arg, "--session="):
-					continue
-				case arg == "--session":
-					i++
-					continue
-				case arg == "--as" && i+2 < len(args):
-					i++
-					label = literal(args[i])
-				case strings.HasPrefix(arg, "--as="):
-					label = strings.TrimPrefix(arg, "--as=")
-				default:
-					return "", false, false
-				}
-				if labelRE.MatchString(label) {
-					return label, false, false
-				}
-				return "", false, false
-			}
+			c.atc(words)
+			return true
 		}
 	}
-	return "", false, false
+	return false
 }
 
 func literal(w *syntax.Word) string {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -51,6 +52,16 @@ func lfsRepresentation(f gitstore.Captured) string {
 }
 
 func resource(path string) bool { return strings.HasPrefix(path, resourcePrefix) }
+
+// The internal resource key belongs in structured state. Show the CLI
+// spelling in instructions so it cannot be mistaken for an absolute path.
+func claimLabel(path string) string {
+	if name, ok := strings.CutPrefix(path, resourcePrefix); ok {
+		return "--resource " + name
+	}
+	return strconv.Quote(path)
+}
+
 func (a *App) paths(names, resources []string) ([]string, error) {
 	return a.resolvePaths(names, resources, a.repo.Path)
 }
@@ -59,20 +70,23 @@ func (a *App) resolvePaths(names, resources []string, resolve func(string, strin
 	for _, name := range names {
 		p, e := resolve(a.cwd, name)
 		if e != nil {
+			if r, ok := strings.CutPrefix(name, resourcePrefix); ok && safeLabel(r) {
+				return nil, bad("%q is a resource identifier. Use --resource %s with claim, renew or release. Omit resources from checkpoint file lists", name, r)
+			}
 			return nil, bad("%v", e)
 		}
 		out = append(out, p)
 	}
 	for _, r := range resources {
 		if !safeLabel(r) {
-			return nil, bad("invalid resource name")
+			return nil, bad("invalid resource name. Use a single label without spaces, such as --resource build")
 		}
 		out = append(out, resourcePrefix+r)
 	}
 	slices.Sort(out)
 	for i := 1; i < len(out); i++ {
 		if out[i] == out[i-1] {
-			return nil, bad("duplicate selection %q", out[i])
+			return nil, bad("duplicate selection %s. List each path or resource only once", claimLabel(out[i]))
 		}
 	}
 	return out, nil
@@ -88,18 +102,39 @@ func expectedGen(o options) (int64, error) {
 	return n, nil
 }
 func (a *App) editCommand(o options) (M, error) {
-	if err := a.expire(); err != nil {
-		return nil, err
+	// Diagnose argument mistakes before inspecting files or expiring
+	// leases. A repeated read argument is still a multi-file read.
+	resolve := a.repo.Path
+	switch o.cmd {
+	case "read":
+		if err := o.count(1, 1); err != nil {
+			return nil, err
+		}
+	case "quick":
+		if err := o.count(0, 0); err != nil {
+			return nil, err
+		}
+	case "claim":
+		if len(o.pos) == 0 && !o.has("resource") {
+			return nil, bad("claim at least one file or named resource. Use atc --as %s claim FILE... or atc --as %s claim --resource NAME", a.worker, a.worker)
+		}
+		resolve = func(cwd, name string) (string, error) {
+			p, err := a.repo.Path(cwd, name)
+			if err != nil {
+				return "", fmt.Errorf("%w. Claim individual files, including new paths, before editing. Directory scopes belong on task add --path", err)
+			}
+			return p, nil
+		}
 	}
 	gen, err := expectedGen(o)
 	if err != nil {
 		return nil, err
 	}
-	paths, err := a.paths(o.pos, o.flags["resource"])
+	paths, err := a.resolvePaths(o.pos, o.flags["resource"], resolve)
 	if err != nil {
-		if o.cmd == "claim" {
-			return nil, bad("%v. Claim individual files, including new paths, before editing. Directory scopes belong on task add --path", err)
-		}
+		return nil, err
+	}
+	if err := a.expire(); err != nil {
 		return nil, err
 	}
 	// A long-running live tool can outlast a lease, even if the process
@@ -122,9 +157,6 @@ func (a *App) editCommand(o options) (M, error) {
 	}
 	switch o.cmd {
 	case "read":
-		if err = o.count(1, 1); err != nil {
-			return nil, err
-		}
 		return a.readFile(paths[0], true)
 	case "release":
 		return a.release(paths, gen, false)
@@ -133,9 +165,6 @@ func (a *App) editCommand(o options) (M, error) {
 	case "claim":
 		return a.claim(paths, o.has("review"), gen, "", "")
 	case "quick":
-		if err = o.count(0, 0); err != nil {
-			return nil, err
-		}
 		return a.quick(paths, guards)
 	}
 	return nil, bad("unknown edit command")
@@ -193,11 +222,14 @@ func (a *App) subscribe(tx *sql.Tx, se *Session, holder *Claim) error {
 }
 
 func (a *App) heldError(holder *Claim) error {
-	item := fmt.Sprintf("%q", holder.Path)
-	if holder.Resource {
-		item = fmt.Sprintf("resource %q", strings.TrimPrefix(holder.Path, resourcePrefix))
+	return conflict("%s held by %s on task %d. Release notice subscribed in atc --as %s inbox", claimLabel(holder.Path), holder.Worker, holder.Task, a.worker)
+}
+
+func (a *App) otherTaskDraft(d *Draft) error {
+	if d.Worker == a.worker {
+		return conflict("%q is your draft on task %d. To resume it, finish or release your active claims, then run atc --as %s start %d and review the draft before reclaiming it", d.Path, d.Task, a.worker, d.Task)
 	}
-	return conflict("%s held by %s on task %d. Release notice subscribed in atc --as %s inbox", item, holder.Worker, holder.Task, a.worker)
+	return conflict("%q is a draft of task %d. Arrange a handoff or wait for a checkpoint. Coordinate with atc --as %s task note %d TEXT --to %s", d.Path, d.Task, a.worker, d.Task, d.Worker)
 }
 
 func (s *State) reviewBinding(se *Session, path string) string {
@@ -239,6 +271,31 @@ func observeVersion(tx *sql.Tx, se *Session, path string, entry readVersion, bin
 		se.ID, path, encode(entry), binding)
 	return err
 }
+
+// A root-relative draft name repeated inside a subdirectory can name a
+// different, absent file. Never redirect the read or credit the other path.
+func (a *App) absentDraftHint(s *State, se *Session, path string) string {
+	if a.cwd == a.repo.Root || len(s.Drafts) == 0 || s.Drafts[path] != nil {
+		return ""
+	}
+	subdir, err := filepath.Rel(a.repo.Root, a.cwd)
+	if err != nil {
+		return ""
+	}
+	name, ok := strings.CutPrefix(path, subdir+"/")
+	if !ok {
+		return ""
+	}
+	if d := s.Drafts[name]; d == nil || d.Task != se.Task {
+		return ""
+	}
+	local, err := filepath.Rel(subdir, name)
+	if err != nil || local == "." {
+		return ""
+	}
+	return fmt.Sprintf("Task %d has a separate draft %q. From %q, use %q as FILE in atc --as %s read -- FILE.", se.Task, name, subdir, local, se.Worker)
+}
+
 func (a *App) readFile(path string, include bool) (M, error) {
 	s, err := a.load()
 	if err != nil {
@@ -306,6 +363,9 @@ func (a *App) readFile(path string, include bool) (M, error) {
 		if f.LFS != nil {
 			m["lfs"] = f.LFS
 			m["pointer"] = f.Pointer
+			if f.Pointer {
+				m["_notice"] = "ATC read a Git LFS pointer. Check with the lead before replacing it. Edit the expanded asset.\n"
+			}
 			if f.Content == nil {
 				m["content_omitted"] = true
 				m["_text"] = string(f.Data)
@@ -320,7 +380,12 @@ func (a *App) readFile(path string, include bool) (M, error) {
 			m["_text"] = m["content"]
 		}
 		if f.OID == "" {
-			m["_notice"] = fmt.Sprintf("ATC recorded %q as absent.\n", path)
+			notice := fmt.Sprintf("ATC recorded %q as absent.\n", path)
+			if hint := a.absentDraftHint(s, se, path); hint != "" {
+				m["guidance"] = hint
+				notice += hint + "\n"
+			}
+			m["_notice"] = notice
 		}
 	}
 	return m, nil
@@ -342,6 +407,68 @@ func held(s *State, path string) *Claim {
 	}
 	return nil
 }
+
+// Tracking rules can change how a file is interpreted without changing
+// its inode or Git blob. Expiry may only need a subset of the observations
+// when the other files inspected for a move are still being edited.
+func (a *App) checkClaimAttributes(files []string, before map[string]string) error {
+	if len(files) == 0 {
+		return nil
+	}
+	current, err := a.repo.AttributeVersions(files)
+	if err != nil {
+		return conflict("cannot recheck Git attributes. Inspect the current rules before retrying. %v", err)
+	}
+	for path, stamp := range current {
+		if prev, ok := before[path]; !ok || prev != stamp {
+			return conflict("Git attributes changed at %q. Inspect the rules and affected files before retrying the complete group", path)
+		}
+	}
+	return nil
+}
+
+// Collect all outstanding reads for a group. A structural blocker (such
+// as another task's draft) takes precedence over a request to read again.
+type claimReview struct {
+	stale, unread, ready []string
+	draft, absent, lfs   bool
+}
+
+func (r *claimReview) guidance(worker string, paths []string) error {
+	if len(r.stale)+len(r.unread)+len(r.ready) == 0 {
+		return nil
+	}
+	var msg strings.Builder
+	if len(r.stale) > 0 {
+		fmt.Fprintf(&msg, "stale read of %s. ", strings.Join(r.stale, ", "))
+		if r.lfs {
+			msg.WriteString("Git LFS tracking changed or the file switched between a pointer and expanded content. ")
+		}
+	}
+	if len(r.unread) > 0 {
+		fmt.Fprintf(&msg, "Draft needs review at %s. ", strings.Join(r.unread, ", "))
+	}
+	if len(r.stale)+len(r.unread) > 0 {
+		fmt.Fprintf(&msg, "Run atc --as %s read -- FILE once per listed path", worker)
+		if r.absent {
+			msg.WriteString(", including absent files")
+		}
+		msg.WriteString(". Inspect the current contents. ")
+	} else {
+		fmt.Fprintf(&msg, "Draft needs review at %s. Current reads recorded. ", strings.Join(r.ready, ", "))
+	}
+	fmt.Fprintf(&msg, "Retry the entire group with atc --as %s claim", worker)
+	if r.draft {
+		msg.WriteString(" --review")
+	}
+	for _, path := range paths {
+		if name, ok := strings.CutPrefix(path, resourcePrefix); ok {
+			fmt.Fprintf(&msg, " --resource %s", name)
+		}
+	}
+	return conflict("%s -- FILE... before editing", msg.String())
+}
+
 func (a *App) claim(paths []string, review bool, gen int64, token, call string) (M, error) {
 	if len(paths) == 0 {
 		return nil, bad("claim at least one file or named resource")
@@ -369,10 +496,16 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 		}
 	}
 	var entries map[string]gitstore.Entry
+	var attributes map[string]string
+	var pointers []string
 	captured := map[string]gitstore.Captured{}
 	if len(files) > 0 {
 		if err = a.checkBase(before); err != nil {
 			return nil, err
+		}
+		attributes, err = a.repo.AttributeVersions(files)
+		if err != nil {
+			return nil, conflict("cannot inspect Git attributes. %v", err)
 		}
 		if err = a.repo.CheckPaths(files); err != nil {
 			return nil, conflict("%v", err)
@@ -395,6 +528,9 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 			}
 			f.Data, f.Content = nil, nil
 			captured[p] = f
+			if f.Pointer {
+				pointers = append(pointers, strconv.Quote(p))
+			}
 		}
 		fault("claim-before-transaction")
 	}
@@ -438,6 +574,7 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 				return conflict("replayed tool call; start a fresh edit")
 			}
 		}
+		var pending claimReview
 		for _, p := range paths {
 			c := held(s, p)
 			if c != nil && (c.Session != se.ID || c.Path != p) {
@@ -448,7 +585,7 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 				return a.subscribe(tx, se, c)
 			}
 			if gen != 0 && (c == nil || c.Generation != gen) {
-				return conflict("stale claim generation for %q", p)
+				return conflict("stale claim generation for %s. Inspect atc --as %s status --mine", claimLabel(p), a.worker)
 			}
 			// A stale preflight must not pick up the next lease for a path.
 			old := before.Claims[p]
@@ -467,47 +604,60 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 					return conflict("protected pre-existing change at %q. Preserve it and tell the lead. Choose a disjoint file until the change is resolved and the lead reviews reconciliation", q)
 				}
 			}
-			var stamp, binding string
-			err = tx.QueryRow("SELECT stamp, review FROM observations WHERE session=? AND path=?", se.ID, p).Scan(&stamp, &binding)
-			if err != nil && err != sql.ErrNoRows {
-				return err
-			}
-			if stamp != "" {
-				var read readerStamp
-				if err = json.Unmarshal([]byte(stamp), &read); err != nil {
-					return err
-				}
-				// The checkpoint and hook observations in older stores carry
-				// only a Git entry. Draft approval always requires a read
-				// of the current representation, including on upgrade.
-				if read.Entry != captured[p].Entry || (read.LFS != "" || binding != "") && read.LFS != lfsRepresentation(captured[p]) {
-					return conflict("stale read of %q. Use atc --as %s read FILE, review the current contents and retry the entire claim group before editing", p, a.worker)
-				}
-			}
 			for q := range s.Drafts {
 				if p != q && collides(p, q) {
 					return conflict("%q overlaps draft %q", p, q)
 				}
 			}
-			if d := s.Drafts[p]; d != nil {
+			d := s.Drafts[p]
+			if d != nil {
 				if d.Task != se.Task {
-					return conflict("%q is a draft of task %d; arrange handoff or wait for a checkpoint", p, d.Task)
+					return a.otherTaskDraft(d)
 				}
 				if d.Baseline != entries[p] {
 					return conflict("draft baseline for %q changed; review task history", p)
 				}
-				if e := s.checkMoveClaim(d, captured); e != nil {
+				if e := s.checkMoveClaim(d, captured, a.worker); e != nil {
 					return e
-				}
-				if d.needsLiveReview(actual, captured[p]) && (!review || binding == "" || binding != s.reviewBinding(actual, p)) {
-					return conflict("%q needs review. Run atc --as %s read FILE for each draft, inspect the current bytes, then use atc --as %s claim --review FILE... for the group", p, a.worker, a.worker)
 				}
 			} else if entries[p] != captured[p].Entry {
 				return conflict("unclaimed change at %q. Preserve the external edit and tell the lead. Claim a disjoint file before editing", p)
 			}
+			var stamp, binding string
+			err = tx.QueryRow("SELECT stamp, review FROM observations WHERE session=? AND path=?", se.ID, p).Scan(&stamp, &binding)
+			if err != nil && err != sql.ErrNoRows {
+				return err
+			}
+			var changed bool
+			if stamp != "" {
+				var read readerStamp
+				if err = json.Unmarshal([]byte(stamp), &read); err != nil {
+					return err
+				}
+				// Older observations carry only a Git entry. Draft approval
+				// always requires a read of the current representation.
+				lfsChanged := (read.LFS != "" || binding != "") && read.LFS != lfsRepresentation(captured[p])
+				changed = read.Entry != captured[p].Entry || lfsChanged
+				pending.lfs = pending.lfs || lfsChanged
+			}
+			required := d != nil && d.needsLiveReview(actual, captured[p])
+			pending.draft = pending.draft || required
+			if changed || required && (binding == "" || binding != s.reviewBinding(actual, p)) {
+				if changed {
+					pending.stale = append(pending.stale, strconv.Quote(p))
+				} else {
+					pending.unread = append(pending.unread, strconv.Quote(p))
+				}
+				pending.absent = pending.absent || captured[p].OID == ""
+			} else if required && !review {
+				pending.ready = append(pending.ready, strconv.Quote(p))
+			}
 		}
-		resume, err := s.reviewMoveGroups(captured)
+		resume, err := s.reviewMoveGroups(captured, a.worker)
 		if err != nil {
+			return err
+		}
+		if err := pending.guidance(a.worker, paths); err != nil {
 			return err
 		}
 		group := s.serial()
@@ -569,6 +719,9 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 			return nil
 		}
 		fault("claim-in-transaction")
+		if err := a.checkClaimAttributes(files, attributes); err != nil {
+			return err
+		}
 		for _, path := range files {
 			if e := a.repo.CheckFileVersion(path, captured[path].Identity); e != nil {
 				return conflict("claim refused. %v. Read the files again and retry the complete group", e)
@@ -583,9 +736,16 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 		return nil, busy
 	}
 	hint := fmt.Sprintf("Lease %ds. For long edits run atc --as %s renew before expiry.", lease, a.worker)
+	if len(pointers) > 0 {
+		hint += "\nGit LFS pointer detected at " + strings.Join(pointers, ", ") + ". Check with the lead before replacing it. Edit the expanded asset."
+	}
+	labels := make([]string, len(paths))
+	for i, path := range paths {
+		labels[i] = claimLabel(path)
+	}
 	m := M{"claims": acquired, "generation": acquired[0].Generation, "session": se.ID,
 		"lease_seconds": lease, "guidance": hint,
-		"_text": fmt.Sprintf("Claimed %s for task %d\n%s\n", display(strings.Join(paths, ", ")), se.Task, hint)}
+		"_text": fmt.Sprintf("Claimed %s for task %d\n%s\n", strings.Join(labels, ", "), se.Task, hint)}
 	for _, c := range acquired {
 		if c.Generation != acquired[0].Generation {
 			delete(m, "generation")
@@ -649,15 +809,21 @@ func (a *App) owned(s *State, paths []string, gen int64) ([]*Claim, error) {
 		c := s.Claims[p]
 		if c == nil && gen == 0 && !resource(p) {
 			if d := s.Drafts[p]; d != nil {
-				if d.Task != se.Task || d.Worker != a.worker {
+				if d.Task != se.Task {
+					return nil, a.otherTaskDraft(d)
+				}
+				if d.Worker != a.worker {
 					return nil, conflict("%q is a draft of task %d assigned to %s. Coordinate with atc --as %s task note %d TEXT --to %s before changing it", p, d.Task, d.Worker, a.worker, d.Task, d.Worker)
 				}
 				return nil, conflict("no matching active claim for %q. This is a draft of task %d. Inspect it with atc --as %s read FILE and reclaim with atc --as %s claim --review FILE... before editing or checkpointing", p, d.Task, a.worker, a.worker)
 			}
 			return nil, conflict("no matching active claim for %q. Checkpoint releases included files automatically. Use atc --as %s status --mine to see remaining claims", p, a.worker)
 		}
+		if c != nil && gen == 0 && c.Session != se.ID && c.Expires > now() {
+			return nil, conflict("%s held by %s on task %d. Coordinate with atc --as %s task note %d TEXT --to %s", claimLabel(p), c.Worker, c.Task, a.worker, c.Task, c.Worker)
+		}
 		if c == nil || c.Session != se.ID || c.Task != se.Task || gen != 0 && gen != c.Generation || c.Expires <= now() {
-			return nil, conflict("no matching active claim for %q", p)
+			return nil, conflict("no matching active claim for %s. Inspect atc --as %s status --mine", claimLabel(p), a.worker)
 		}
 		selected = append(selected, c)
 	}
@@ -808,11 +974,12 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 			baselines[c.Path] = c.Baseline
 		}
 	}
+	attributes, attrErr := a.repo.AttributeVersions(files)
 	view, viewErr := a.repo.ComparisonView(before.Integration, files, baselines)
 	for _, path := range files {
 		// An interruption still needs an inspectable draft if today's
 		// tracking rules or the file itself cannot be inspected.
-		if viewErr != nil {
+		if viewErr != nil || attrErr != nil {
 			unclear[path] = true
 			continue
 		}
@@ -917,6 +1084,9 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 		}
 		return nil
 	}, func() error {
+		if err := a.checkClaimAttributes(slices.Collect(maps.Keys(versions)), attributes); err != nil {
+			return err
+		}
 		for _, c := range scope {
 			version, ok := versions[c.Path]
 			if !ok {
@@ -933,10 +1103,6 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 	}
 	return M{"released": released, "drafts": drafts, "_text": fmt.Sprintf("Released %d claims, retained %d drafts\n", len(released), len(drafts))}, nil
 }
-func (a *App) free(tx *sql.Tx, s *State, c *Claim, entry gitstore.Entry, reason string) error {
-	return a.freeVersion(tx, s, c, readVersion{Entry: entry}, reason)
-}
-
 func (a *App) freeVersion(tx *sql.Tx, s *State, c *Claim, entry readVersion, reason string) error {
 	p := c.Path
 	if !c.Resource {
@@ -952,6 +1118,9 @@ func (a *App) freeVersion(tx *sql.Tx, s *State, c *Claim, entry readVersion, rea
 		}
 	}
 	detail := p + " released"
+	if c.Resource {
+		detail = claimLabel(p) + " released"
+	}
 	if d := s.Drafts[p]; d != nil {
 		detail += fmt.Sprintf(". Task %d still has a draft. Inspect atc explain %d before claiming", d.Task, d.Task)
 	}
@@ -970,10 +1139,6 @@ func (a *App) freeVersion(tx *sql.Tx, s *State, c *Claim, entry readVersion, rea
 
 // A checkpoint updates its claimant's own observation. A restore replaces
 // live bytes for everyone and must notify the previous author as well.
-func (a *App) notifyReaders(tx *sql.Tx, s *State, path string, entry gitstore.Entry, except string) error {
-	return a.notifyVersions(tx, s, path, readVersion{Entry: entry}, except)
-}
-
 func (a *App) notifyVersions(tx *sql.Tx, s *State, path string, entry readVersion, except string) error {
 	current := encode(entry)
 	for _, se := range s.Sessions {
@@ -1080,7 +1245,7 @@ func (a *App) quick(resources []string, guards []*os.File) (m M, err error) {
 		return nil, err
 	}
 	if len(cfg.Quick.Command) == 0 {
-		return nil, missing("no quick command configured")
+		return nil, missing("no quick command configured. For shared checkout feedback, ask the lead to configure [quick] in atc.toml. For a pinned check use atc check NAME --task TASK with a [checks.NAME] profile")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1092,7 +1257,7 @@ func (a *App) quick(resources []string, guards []*os.File) (m M, err error) {
 		}
 		for _, p := range resources {
 			if c := s.Claims[p]; c != nil && c.Worker == a.worker {
-				return nil, conflict("%s already held; run quick without re-acquiring it", p)
+				return nil, conflict("you already hold %s. Run atc --as %s quick without that option", claimLabel(p), a.worker)
 			}
 		}
 		reply, e := a.claim(resources, false, 0, "", "")

@@ -391,6 +391,7 @@ func expectsPath(scopes []string, path string) bool {
 }
 
 type Evidence struct {
+	Request    int64          `json:"request"`
 	Job        int64          `json:"job"`
 	Task       int            `json:"task,omitempty"`
 	Profile    string         `json:"profile"`
@@ -471,7 +472,7 @@ func latest(q query) ([]Receipt, error) {
 }
 func evidence(s *State, r Receipt, drift string, dirty map[int]bool, cfg runner.Config) Evidence {
 	in := r.Input
-	e := Evidence{Job: r.Job, Task: in.Task, Profile: in.Recipe.Profile, Commit: in.Commit, Members: in.Members, Final: in.Final,
+	e := Evidence{Request: r.Request, Job: r.Job, Task: in.Task, Profile: in.Recipe.Profile, Commit: in.Commit, Members: in.Members, Final: in.Final,
 		Outcome: r.Result.Outcome, Valid: r.Result.Valid, Diagnostic: r.Result.Diagnostic, Log: r.Result.Log}
 	e.Outdated = first(r.Stale, drift, current(s, in))
 	if e.Outdated == "" {
@@ -496,17 +497,25 @@ func evidence(s *State, r Receipt, drift string, dirty map[int]bool, cfg runner.
 	return e
 }
 func (e Evidence) label() string {
-	result := strings.ToUpper(e.Outcome)
-	if !e.Valid {
-		result += " (invalid)"
+	result := outcomeLabel(e.Outcome, e.Valid, e.Final && !e.Current)
+	if e.Final {
+		result = "FINAL " + result
 	}
-	if !e.Current {
+	if !e.Current && !e.Final {
 		result += " (historical)"
 	}
 	if e.NewerDraft {
 		result += " +draft"
 	}
 	return result
+}
+
+func (e Evidence) inspect(worker string) string {
+	command := "receipt"
+	if e.Current && e.Valid && !e.Passed && e.Log != "" {
+		command = "logs"
+	}
+	return fmt.Sprintf("atc --as %s %s %d", worker, command, e.Request)
 }
 
 type TaskView struct {
@@ -703,6 +712,13 @@ func (a *App) status(o options) (M, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "ATC  %s   base %s   integration %s   generation %d\n", display(a.repo.Root), short(s.Project.Base), short(s.Integration), s.Generation)
+	if o.has("mine") {
+		if se := s.Sessions[a.worker]; se != nil && se.Task != 0 {
+			fmt.Fprintf(&b, "Active task %d for %s\n", se.Task, a.worker)
+		} else {
+			fmt.Fprintf(&b, "No active task for %s\n", a.worker)
+		}
+	}
 	if drift != "" {
 		fmt.Fprintf(&b, "! %s\n", display(drift))
 	}
@@ -743,7 +759,7 @@ func (a *App) status(o options) (M, error) {
 			fmt.Fprint(&b, " done")
 		}
 		for _, e := range v.Evidence {
-			fmt.Fprintf(&b, "  %s %s", e.Profile, e.label())
+			fmt.Fprintf(&b, "  %s %s (request %d)", e.Profile, e.label(), e.Request)
 		}
 		fmt.Fprintf(&b, "\n     %s\n", display(v.Next))
 		for _, overlap := range v.PathWarnings {
@@ -761,7 +777,7 @@ func (a *App) status(o options) (M, error) {
 				fmt.Fprintf(&b, "     %s  %s\n", display(v.Question), display(v.Answer))
 			}
 			for _, e := range v.Evidence {
-				fmt.Fprintf(&b, "     Job %d  %s %s  %s %s\n", e.Job, short(e.Commit), display(e.Diagnostic), display(e.Outdated), display(e.Log))
+				fmt.Fprintf(&b, "     %s  request %d  job %d  %s  %s  %s %s\n", e.Profile, e.Request, e.Job, short(e.Commit), e.inspect(a.worker), display(e.Diagnostic), display(e.Outdated))
 			}
 			if o.cmd == "review" && v.Tip != "" {
 				patch, e := a.repo.Diff(v.ParentTip, v.Tip, nil)
@@ -779,7 +795,7 @@ func (a *App) status(o options) (M, error) {
 		}
 	}
 	for _, e := range workspace {
-		fmt.Fprintf(&b, "WORKSPACE   %s %s   %s   job %d\n", short(e.Commit), e.Profile, e.label(), e.Job)
+		fmt.Fprintf(&b, "WORKSPACE   %s %s   %s   job %d   %s\n", short(e.Commit), e.Profile, e.label(), e.Job, e.inspect(a.worker))
 	}
 	if len(workspace) == 0 {
 		fmt.Fprintln(&b, "WORKSPACE   untested")
@@ -790,7 +806,11 @@ func (a *App) status(o options) (M, error) {
 			continue
 		}
 		remaining := (c.Expires - now()) / 1000
-		fmt.Fprintf(&b, "CLAIM       %s   %s   %ds", c.Worker, display(p), remaining)
+		name := p
+		if c.Resource {
+			name = "--resource " + strings.TrimPrefix(p, resourcePrefix)
+		}
+		fmt.Fprintf(&b, "CLAIM       %s   %s   %ds", c.Worker, display(name), remaining)
 		if c.MoveGroup != 0 {
 			fmt.Fprintf(&b, "   move group %d", c.MoveGroup)
 		}
@@ -825,11 +845,7 @@ func (a *App) status(o options) (M, error) {
 	for _, j := range jobs {
 		if j["status"] == "queued" || j["status"] == "running" || j["status"] == "canceling" {
 			hidden--
-			fmt.Fprintf(&b, "JOB         %v  %s   %s", j["id"], j["status"], j["profile"])
-			if wait, ok := j["wait_request"]; ok {
-				fmt.Fprintf(&b, "   atc --as %s wait %v", a.worker, wait)
-			}
-			b.WriteByte('\n')
+			a.writeJob(&b, j, false)
 		}
 	}
 	if hidden > 0 {
@@ -884,6 +900,11 @@ func checkAdvice(v *TaskView, worker string, cfg runner.Config, configErr error,
 		}
 		if request := pending[pendingCheck{v.ID, v.Tip, recipe.Digest}]; request != 0 {
 			return fmt.Sprintf("atc --as %s wait %d", worker, request)
+		}
+		for _, e := range v.Evidence {
+			if e.Profile == profile && e.Current {
+				return e.inspect(worker)
+			}
 		}
 		return fmt.Sprintf("atc --as %s check %s --task %d --wait", worker, profile, v.ID)
 	}

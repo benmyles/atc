@@ -3,6 +3,7 @@ package atc
 import (
 	"maps"
 	"slices"
+	"strings"
 )
 
 // Verify the durable proposal before consulting mutable preconditions.
@@ -10,61 +11,66 @@ import (
 // tell us which candidate or live writes the user would be retiring.
 func (it *intent) validJournal(s *State, action, worker, phase string) bool {
 	p := &it.Plan
-	if it.ID != s.Pending || p.Action != action || p.Worker != worker ||
+	if it.ID != s.Pending || p.Action != action || p.Worker != worker || strings.TrimSpace(it.Message) == "" ||
 		p.Generation != s.Generation || p.Identity != s.Project.Identity ||
 		p.Base != s.Project.Base || p.Index != s.Project.Index || p.Integration != s.Integration ||
 		phase == "writing" && action != "restore" {
 		return false
 	}
 	if action == "checkpoint" || action == "restore" {
-		if !p.validSelection(s.Reserved) {
+		if !p.validSelection(s.Reserved, s.Project.Format) {
 			return false
 		}
 	} else if len(s.Reserved) != 0 || len(p.Leases) != 0 {
 		return false
 	}
-	if action == "restack" && p.checkBranchScope(s) != nil {
-		return false
-	}
-	if phase == "intent" {
-		return it.Integration == "" && it.NewTip == "" && it.Checkpoint == nil &&
-			len(it.Restacked) == 0 && slices.Contains([]string{"checkpoint", "depends", "restack", "restore", "reconcile"}, action)
-	}
-	if it.Integration == "" || action != "restack" && len(it.Restacked) > 0 {
-		return false
-	}
-	if action == "reconcile" {
-		if p.Reconcile == nil || it.NewTip != "" || it.Checkpoint != nil {
-			return false
-		}
-		want := p.Reconcile.Head
-		if want == p.Base {
-			want = p.Integration
-		}
-		return it.Integration == want
-	}
+	// Even an unbuilt intent must identify the reviewed task and parent.
+	// These references cannot change while the generation is reserved.
 	t := s.Tasks[p.Task]
-	if t == nil || t.head() != p.Current {
+	if action != "reconcile" && (t == nil || t.head() != p.Current) {
 		return false
 	}
 	switch action {
 	case "restack":
-		return it.Checkpoint == nil && it.NewTip == "" && it.validBranchEntries(s)
+		if p.checkBranchScope(s) != nil {
+			return false
+		}
+	case "reconcile":
+		if p.Reconcile == nil || p.Reconcile.Head == "" || p.Task != 0 {
+			return false
+		}
 	case "depends":
 		parent := s.Tasks[p.Parent]
 		if p.Source != t.ParentTip || parent == nil || parent.Tip == "" ||
 			parent.Tip != first(p.CurrentParentTip, p.ParentTip) || (p.Via == "") != (p.CurrentParentTip == "") {
 			return false
 		}
-		if t.Tip == "" {
-			return it.NewTip == "" && it.Checkpoint == nil && len(p.Paths) == 0
-		}
 	case "checkpoint", "restore":
-		if t.Parent != p.Parent || t.ParentTip != p.ParentTip {
+		if t.Parent != p.Parent || t.ParentTip != p.ParentTip || (p.Source != "") != (action == "restore") {
 			return false
 		}
 	default:
 		return false
+	}
+	if phase == "intent" {
+		return it.Integration == "" && it.NewTip == "" && it.Checkpoint == nil && len(it.Restacked) == 0
+	}
+	if it.Integration == "" || action != "restack" && len(it.Restacked) > 0 {
+		return false
+	}
+	switch action {
+	case "reconcile":
+		want := p.Reconcile.Head
+		if want == p.Base {
+			want = p.Integration
+		}
+		return it.NewTip == "" && it.Checkpoint == nil && it.Integration == want
+	case "restack":
+		return it.Checkpoint == nil && it.NewTip == "" && it.validBranchEntries(s)
+	case "depends":
+		if t.Tip == "" {
+			return it.NewTip == "" && it.Checkpoint == nil && len(p.Paths) == 0
+		}
 	}
 	cp := it.Checkpoint
 	if cp == nil || it.NewTip == "" || cp.Commit != it.NewTip || cp.Task != p.Task ||
@@ -87,7 +93,7 @@ func (it *intent) validJournal(s *State, action, worker, phase string) bool {
 	return cp.Previous == previous && cp.Source == source && maps.Equal(cp.Members, members)
 }
 
-func (p *proposal) validSelection(reserved []string) bool {
+func (p *proposal) validSelection(reserved []string, format string) bool {
 	if len(p.Paths) == 0 || len(p.Paths) != len(p.Proposed) ||
 		len(p.Before) != len(p.Paths)+len(p.MoveSources) ||
 		!slices.Equal(reserved, p.reviewedPaths()) {
@@ -107,7 +113,9 @@ func (p *proposal) validSelection(reserved []string) bool {
 	}
 	seen := map[string]bool{}
 	for _, path := range p.Paths {
-		if _, ok := p.Proposed[path]; !ok || seen[path] {
+		f, ok := p.Proposed[path]
+		if !ok || seen[path] || !f.ValidObservation(path, format) || f.Entry == p.Before[path].Entry ||
+			p.Action == "checkpoint" && (f.OID == "") != (f.Identity == "") {
 			return false
 		}
 		seen[path] = true
@@ -118,8 +126,8 @@ func (p *proposal) validSelection(reserved []string) bool {
 		}
 		seen[path] = true
 	}
-	for path := range p.Before {
-		if !seen[path] || p.Action == "checkpoint" && p.Leases[path] <= 0 {
+	for path, f := range p.Before {
+		if !seen[path] || !f.ValidObservation(path, format) || p.Action == "checkpoint" && p.Leases[path] <= 0 {
 			return false
 		}
 	}

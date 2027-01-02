@@ -241,3 +241,59 @@ func TestLFSAuditSharesFailuresOnlyWithinBatch(t *testing.T) {
 	}
 	must(t, r.Verify(rev))
 }
+
+// A pointer preview must distinguish missing media from a malformed
+// cache entry or an invalid storage setting. Only absence calls for a fetch.
+func TestLFSPointerPreviewExplainsOrdinaryCacheFailures(t *testing.T) {
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			f := newFixture(t, format)
+			f.init()
+			r := f.repo
+			o := payload("cobalt\n")
+			storage, err := r.LFSStorage()
+			must(t, err)
+			file := o.path(storage)
+			check := func(want string, missing bool) {
+				t.Helper()
+				_, move := r.PointerMoveOID(o)
+				for _, err := range []error{r.CheckLFSPointer("color.bin", o), move} {
+					if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(strings.ToLower(err.Error()), "fetch") != missing {
+						t.Fatalf("expected %q (missing %t), got %v", want, missing, err)
+					}
+				}
+			}
+			check(o.OID, true)
+			f.git("config", "lfs.storage", r.media())
+			check("overlap", false)
+			f.git("config", "--unset", "lfs.storage")
+			must(t, os.MkdirAll(filepath.Dir(file), 0700))
+			must(t, os.WriteFile(file, []byte("short"), 0600))
+			check("size", false)
+			must(t, os.WriteFile(file, []byte("silver\n"), 0600))
+			check("SHA-256", false)
+			must(t, os.WriteFile(file, []byte("cobalt\n"), 0600))
+			must(t, r.CheckLFSPointer("color.bin", o))
+			got, err := r.PointerMoveOID(o)
+			must(t, err)
+			want, err := blobID(format, []byte("cobalt\n"))
+			must(t, err)
+			if got != want {
+				t.Fatalf("wrong move blob ID %s", got)
+			}
+			if _, err := os.Stat(o.path(r.media())); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("preview populated private media: %v", err)
+			}
+			// A healthy ordinary object cannot mask corruption in private history.
+			private := o.path(r.media())
+			must(t, os.MkdirAll(filepath.Dir(private), 0700))
+			must(t, os.WriteFile(private, []byte("silver\n"), 0600))
+			check("private Git LFS", false)
+			must(t, os.WriteFile(private, []byte("cobalt\n"), 0600))
+			must(t, os.Remove(file))
+			must(t, r.CheckLFSPointer("color.bin", o))
+			_, err = r.PointerMoveOID(o)
+			must(t, err)
+		})
+	}
+}

@@ -23,30 +23,30 @@ func (a *App) checkStaleComposition(s *State, p *proposal) error {
 			stale = append(stale, id)
 		}
 	}
-	if len(stale) == 0 {
-		// A different parent can change the meaning of a child's files
-		// through inherited attributes, even with no outdated siblings.
-		if p.Action == "depends" {
-			err := a.previewComposition(s, p)
-			if errors.Is(err, gitstore.ErrConflict) || errors.Is(err, gitstore.ErrUnsupportedCheckout) {
-				return conflict("%v. Integration unchanged. Review the parent and child contributions", err)
-			}
-			return err
+	// A different parent or a selected rule can change how a file is
+	// interpreted even when no sibling is outdated. Classify a rejected
+	// conversion the same way with or without unrelated stale branches.
+	checkAttributes := false
+	for path, f := range p.Proposed {
+		if f.LFS != nil || path == ".gitattributes" || strings.HasSuffix(path, "/.gitattributes") {
+			checkAttributes = true
+			break
 		}
-		// A live LFS rule may be a different task's draft. Check both
-		// planned trees before offering approval or retaining any media.
-		for path, f := range p.Proposed {
-			if f.LFS != nil || path == ".gitattributes" || strings.HasSuffix(path, "/.gitattributes") {
-				if err := a.previewComposition(s, p); err != nil {
-					return conflict("review the proposed Git attributes and selection: %v", err)
-				}
-				break
-			}
-		}
+	}
+	if len(stale) == 0 && p.Action != "depends" && !checkAttributes {
 		return nil
 	}
 	compositionErr := a.previewComposition(s, p)
-	if !errors.Is(compositionErr, gitstore.ErrConflict) {
+	if compositionErr == nil {
+		return nil
+	}
+	if len(stale) == 0 || !errors.Is(compositionErr, gitstore.ErrConflict) {
+		if checkAttributes {
+			return conflict("review the proposed Git attributes and selection: %v", compositionErr)
+		}
+		if errors.Is(compositionErr, gitstore.ErrConflict) || errors.Is(compositionErr, gitstore.ErrUnsupportedCheckout) {
+			return conflict("%v. Integration unchanged. Review the parent and child contributions", compositionErr)
+		}
 		return compositionErr
 	}
 	slices.Reverse(stale)
@@ -163,7 +163,7 @@ func (a *App) restackAdvice(s *State, p *proposal, ids []int) (string, error) {
 			return "", e
 		}
 		if e := a.previewComposition(s, &review); e != nil {
-			if errors.Is(e, gitstore.ErrConflict) {
+			if errors.Is(e, gitstore.ErrConflict) || errors.Is(e, gitstore.ErrUnsupportedCheckout) {
 				return "", nil
 			}
 			return "", e
@@ -296,11 +296,14 @@ func (a *App) planDepends(s *State, o options, p *proposal) error {
 	if err != nil {
 		return err
 	}
+	if id == lower {
+		return conflict("task cycle. Task %d cannot depend on itself. Use atc depends UPPER LOWER --preview with two different task IDs", id)
+	}
 	if s.depends(lower, id) {
-		return conflict("task cycle")
+		return conflict("task cycle. Proposed parent task %d already depends on task %d. Inspect atc explain %d for its code parent and prerequisites", lower, id, lower)
 	}
 	if parent.Tip == "" {
-		return missing("parent task has no checkpoint")
+		return missing("parent task %d has no checkpoint. Check the order in atc depends UPPER LOWER --preview. Inspect atc diff --task %d --live and wait for the lower task's first checkpoint", lower, lower)
 	}
 	if b := s.directBlocker(parent); b != "" {
 		return conflict("parent: %s", b)
@@ -328,7 +331,7 @@ func (a *App) planDepends(s *State, o options, p *proposal) error {
 		p.FollowUp = fmt.Sprintf("Intermediate restack onto task %d at %s. The stack remains outdated. %s. After updating the parent, review atc depends %d %d --preview again", parent.ID, short(parent.Tip), b, t.ID, lower)
 	}
 	if t.Parent == lower && t.ParentTip == parent.Tip {
-		return conflict("dependency is already current")
+		return conflict("dependency is already current. Task %d follows %d.%d. Use atc explain %d to check for other blockers", id, lower, parent.Number, id)
 	}
 	p.Task = id
 	p.Current = t.head()

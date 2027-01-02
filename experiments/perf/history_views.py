@@ -7,6 +7,7 @@ read latency. No workspace, receipt or log is exported from this fixture.
 
 import argparse
 from contextlib import closing
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -66,10 +67,21 @@ def populate(path, size):
 
 def comparable(reply, size):
     """Validate additions in the newer CLI and compare every shared field."""
-    data = dict(reply)
+    data = deepcopy(reply)
     require(data["ok"] and data["version"] == 1, "Unexpected CLI response")
     ids = [job["id"] for job in data["jobs"]]
     require(ids == list(range(size, size - 12, -1)), "Unexpected job order")
+    # This fixture assigns one uncanceled request per job with matching IDs.
+    # Test each new handle before comparing against older schema 3 clients.
+    for job in data["jobs"]:
+        if "receipt_request" in job:
+            require(job.pop("receipt_request") == job["id"], "Wrong receipt request")
+    evidence = list(data.get("workspace", []))
+    for task in data.get("tasks", []):
+        evidence.extend(task["evidence"])
+    for item in evidence:
+        if "request" in item:
+            require(item.pop("request") == item["job"], "Wrong evidence request")
     if "more" in data:
         require(
             data.pop("more") and "--after 0" in data.pop("guidance"),
@@ -80,7 +92,6 @@ def comparable(reply, size):
             data.pop("active_jobs") == data.pop("active_jobs_hidden") == 0,
             "Active work in fixture",
         )
-        data["project"] = dict(data["project"])
         require(
             data.pop("head_ref")
             == data["project"].pop("head_ref")

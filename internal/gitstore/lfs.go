@@ -227,7 +227,7 @@ func (r *Repo) ResolveLFSStorage(name string) (string, error) {
 	}
 	live := within(r.Root, name) && !within(r.CommonDir, name) || within(filepath.Join(name, "objects"), r.Root)
 	if live || r.Store != "" && r.Store != r.Root && (within(r.Store, name) || within(name, r.Store)) {
-		return "", errors.New("Git LFS storage overlaps the checkout or private store")
+		return "", errors.New("configured Git LFS storage overlaps the checkout or private store. Review lfs.storage")
 	}
 	return name, nil
 }
@@ -277,10 +277,10 @@ func (o LFSObject) copy(dst io.Writer, f *os.File) error {
 	}
 	after, err := mediaStat(f)
 	if err != nil || !sameFile(&before, &after) || fmt.Sprintf("%x", h.Sum(nil)) != o.OID {
-		return errors.New("Git LFS payload changed or SHA-256 mismatch")
+		return errors.New("invalid Git LFS payload. Its identity changed or the SHA-256 did not match")
 	}
 	if looksLikePointer(small.Bytes()) {
-		return errors.New("Git LFS payload itself looks like a pointer")
+		return errors.New("expected expanded Git LFS bytes, found another pointer")
 	}
 	return nil
 }
@@ -289,7 +289,7 @@ func (o LFSObject) copy(dst io.Writer, f *os.File) error {
 // discard that file on any error, including a late checksum mismatch.
 func (o LFSObject) WriteTo(storage string, dst io.Writer) error {
 	if err := o.writeStored(storage, dst, false); err != nil {
-		return fmt.Errorf("Git LFS object %s unavailable: %w", o.OID, err)
+		return fmt.Errorf("ordinary Git LFS object %s unavailable: %w", o.OID, err)
 	}
 	return nil
 }
@@ -318,12 +318,12 @@ func (o LFSObject) writeStored(storage string, dst io.Writer, private bool) erro
 	// metadata. Require the verified object to remain at its storage path.
 	current, err := o.open(storage, private)
 	if err != nil {
-		return errors.New("Git LFS object disappeared during verification")
+		return errors.New("stored Git LFS object disappeared during verification")
 	}
 	defer current.Close()
 	after, err := mediaStat(current)
 	if err != nil || !sameFile(&before, &after) {
-		return errors.New("Git LFS object replaced during verification")
+		return errors.New("stored Git LFS object replaced during verification")
 	}
 	return nil
 }
@@ -533,7 +533,7 @@ func (r *Repo) Hydrate(path string, want Entry, object LFSObject) error {
 	name := filepath.Join(r.Root, path)
 	info, err := os.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("Git LFS pointer replaced at %q", path)
+		return fmt.Errorf("checkout Git LFS pointer replaced at %q", path)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(name), ".atc-hydrate-")
 	if err != nil {
@@ -559,10 +559,23 @@ func (r *Repo) CheckLFSPointer(path string, o LFSObject) error {
 	if err := r.WriteLFS(o, io.Discard); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := r.sourceLFS([]string{path}, o, "", true)
-	if err != nil {
-		return fmt.Errorf("Git LFS object %s for %q unavailable. Fetch the object before checkpointing", o.OID, path)
+	if err := r.streamOrdinaryPayload(o, io.Discard); err != nil {
+		return fmt.Errorf("cannot verify Git LFS pointer at %q: %w", path, err)
 	}
-	defer f.Close()
-	return o.copy(io.Discard, f)
+	return nil
+}
+
+// Only a missing object calls for a fetch. Report configuration, access
+// and integrity errors as such. WriteTo also rechecks the cache path
+// after streaming, so a replaced directory invalidates a preview.
+func (r *Repo) streamOrdinaryPayload(o LFSObject, dst io.Writer) error {
+	root, err := r.LFSStorage()
+	if err != nil {
+		return err
+	}
+	err = o.WriteTo(root, dst)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w. Ask the lead to fetch or restore the matching object before checkpointing", err)
+	}
+	return err
 }
