@@ -1,4 +1,4 @@
-# ATC 0.2.6 engineering report
+# ATC 0.2.7 engineering report
 
 **2027-01-02 UTC · Linux release candidate, SQLite schema 3**
 
@@ -7,6 +7,15 @@ checkout. The study provides one successful matched comparison. It
 does **not** establish a general productivity improvement.
 
 ## What shipped
+
+Version 0.2.7 checks restore mounts during preview, verifies local
+Git LFS upload destinations and watches retained copy sources through
+checkpoint admission. It also improves blocked-task guidance, preserves
+eligible collaborator sessions through a handoff, and explains why
+a successful check can leave a newer draft awaiting review.
+[Eight new individual sessions](operations-usability.md) completed three
+of four assignments on each build. The blocked restore is included.
+See the [acceptance cases](acceptance.md) for offline checks.
 
 Version 0.2.6 makes draft ownership, inbox recipients, approval steps
 and final results visible at the point of use. It rejects ambiguous

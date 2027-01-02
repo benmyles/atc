@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/benmyles/atc/internal/gitstore"
@@ -16,6 +17,62 @@ import (
 type anchor struct {
 	Depth int
 	ID    directory
+}
+
+var errMount = errors.New("restore requires the checkout, target and private state on one mount. Separate bind mounts cannot exchange files. Preserve the files and state. Ask the operator to expose the checkout and ATC_STATE_DIR through one shared mount, then preview again")
+
+func sortedChanges(changes []Change) []Change {
+	changes = slices.Clone(changes)
+	slices.SortFunc(changes, func(a, b Change) int { return strings.Compare(a.Path, b.Path) })
+	return changes
+}
+
+// Preflight checks the current mount layout without creating a journal,
+// staging a file or creating missing live directories. Apply repeats the
+// checks against the actual operation directory immediately before writing.
+func Preflight(r *gitstore.Repo, changes []Change) error {
+	state, err := openState(r)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(state)
+	parent, err := privateChild(state, "restore", false)
+	if errors.Is(err, unix.ENOENT) {
+		parent = state
+	} else if err != nil {
+		return err
+	} else {
+		defer unix.Close(parent)
+	}
+	id, err := identify(parent)
+	if err != nil {
+		return err
+	}
+	changes = sortedChanges(changes)
+	if err = validate(r, changes); err != nil {
+		return err
+	}
+	j := journal{repo: r, id: id}
+	for _, c := range changes {
+		if _, _, err := j.checkDestination(c); err != nil {
+			return fmt.Errorf("cannot restore %q: %w", c.Path, err)
+		}
+	}
+	return nil
+}
+
+func (j *journal) checkDestination(c Change) (anchor, uint32, error) {
+	fd, pos, err := j.walk(c.Path, nil, false)
+	if err != nil {
+		return pos, 0, err
+	}
+	if fd >= 0 {
+		defer unix.Close(fd)
+	} else if c.Before.OID != "" {
+		return pos, 0, errors.New("parent changed during preflight")
+	}
+	mode, err := permissions(fd, c)
+	return pos, mode, err
 }
 
 // walk opens the parent of path one component at a time. It returns fd=-1
@@ -39,7 +96,7 @@ func (j *journal) walk(path string, expected *anchor, create bool) (int, anchor,
 			return -1, pos, e
 		}
 		if id.Mount != j.id.Mount {
-			return -1, pos, errors.New("restore state and checkout must be on one mount")
+			return -1, pos, errMount
 		}
 		// A mount ID can change across reboot or namespace boundaries.
 		// Compare it in this process only. Device, inode and birth time
@@ -57,6 +114,15 @@ func (j *journal) walk(path string, expected *anchor, create bool) (int, anchor,
 		if i == len(parts)-1 {
 			if expected != nil && i < expected.Depth {
 				return -1, pos, errors.New("invalid restore ancestry")
+			}
+			// A single file can itself be a bind mount on the same device.
+			var st unix.Statx_t
+			if e = unix.Statx(fd, p, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_MNT_ID, &st); e == nil {
+				if st.Mask&unix.STATX_MNT_ID == 0 || st.Mnt_id != j.id.Mount {
+					return -1, pos, errMount
+				}
+			} else if !errors.Is(e, unix.ENOENT) {
+				return -1, pos, e
 			}
 			result := fd
 			fd = -1

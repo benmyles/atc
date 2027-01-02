@@ -178,6 +178,9 @@ func (a *App) init(trust bool) (M, error) {
 		if err = a.verifyHistory(s); err != nil {
 			return nil, missing("cannot verify retained history. %v", err)
 		}
+		if err = a.checkImportStorage(a.repo, s.Project.Base); err != nil {
+			return nil, err
+		}
 		project := s.Project
 		if trust {
 			project, err = a.trustPolicy("")
@@ -318,6 +321,9 @@ func (a *App) init(trust bool) (M, error) {
 	if err = r.Verify(base); err != nil {
 		return nil, missing("imported base unavailable. Inspect the private store before retrying. %v", err)
 	}
+	if err = a.checkImportStorage(&r, base); err != nil {
+		return nil, err
+	}
 	if trust && !cfg.SourceCurrent() {
 		return nil, conflict("atc.toml changed during import. Review the current policy before retrying")
 	}
@@ -333,6 +339,25 @@ func (a *App) init(trust bool) (M, error) {
 	}
 	return reply, nil
 }
+
+// Import verifies media against a temporary store. Before installing or
+// approving it, also check the live cache against the permanent destination.
+// As in doctor, unused LFS settings do not block an ordinary Git base.
+func (a *App) checkImportStorage(imported *gitstore.Repo, base string) error {
+	_, storageErr := a.repo.LFSStorage()
+	if storageErr == nil {
+		return nil
+	}
+	objects, err := imported.LFSObjects(base)
+	if err != nil {
+		return missing("inspect imported Git LFS files: %v", err)
+	}
+	if len(objects) > 0 {
+		return missing("%v", storageErr)
+	}
+	return nil
+}
+
 func (a *App) initReply(project Project, existing, trust bool) M {
 	reply := M{"project": project, "state": a.dir, "existing": existing}
 	if trust {

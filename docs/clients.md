@@ -79,7 +79,9 @@ and without private state. `atc remove HOST` limits the operation to one
 client. The original `atc install HOST` and `atc uninstall HOST` spellings
 still mean `atc add HOST` and `atc remove HOST`, including for `all`.
 Only the forms of `install` and `uninstall` **without a host** act on
-the user installation.
+the user installation. When scripting any of these four commands, an
+explicit `--` and empty client list returns usage error 2. Omitting
+`--` and all names still selects the command's normal default.
 
 Remove manually merged ATC groups by hand. Codex, Droid and Antigravity
 share skills, which remain while another of those clients still has
@@ -173,9 +175,10 @@ unambiguously. Run the replacement start by itself.
 It never evaluates the shell script. Use the same label on subsequent calls.
 A prompt, a shell variable, a quoted command example and the launcher's
 environment alone do not bind a hook session. The opaque binding includes the
-client family, native session and child identity when present. A post-write
-callback additionally needs its original call and matching claim generation
-to renew a lease. When Droid supplies only a message ID, the adapter combines
+client family, native session and child identity when present. For an LFS
+edit, ATC checks the original file identity and the Git representation
+chosen by its tracking rules. A post-write callback additionally needs
+its original call and matching claim generation to renew a lease. When Droid supplies only a message ID, the adapter combines
 it with a fingerprint of the tool parameters to distinguish edits in that
 message. Identical calls within one message may be indistinguishable. Start a
 fresh edit if ATC reports a replay. If the client provides no correlation ID,
@@ -213,9 +216,14 @@ The shell hook allows Git inspection, including `git status`, `git diff`,
 `git config --get` and `git lfs ls-files`. You can also inspect tags
 with `git tag -n`, list sparse paths, use `git submodule --quiet status`,
 and run `git bundle list-heads` or `git bundle verify`. Use a standalone
-help flag for supported actions, such as `git commit -h` or
-`git lfs fetch --help`. These commands inspect ordinary Git state or
-print usage. Use `atc status`, `atc diff` and `atc show` for private
+help flag for supported actions, such as `git commit -h`,
+`git hook -h` or `git lfs fetch --help`. The hook also recognizes
+`git lfs -v` and an attribute source such as
+`git --attr-source=HEAD check-attr filter -- art/logo.bin`.
+Other supported inspections include `git archive --list`, `git show-index`
+and `git tag --verify v1`. Use `git lfs help` for general usage and
+`git lfs clean --help` for a specific topic. These commands inspect
+ordinary Git state or print usage. Use `atc status`, `atc diff` and `atc show` for private
 task history, ownership and drafts.
 
 Use `git lfs ls-files` to inspect tracked assets. Running `git lfs track`

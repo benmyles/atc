@@ -210,6 +210,31 @@ func TestDroidMessageHasSeveralCalls(t *testing.T) {
 	}
 }
 
+func TestDroidMessageMatchesEquivalentInputs(t *testing.T) {
+	keyFor := func(event, input string) string {
+		t.Helper()
+		body := `{"session_id":"s","message_id":"m","tool_name":"Edit","hook_event_name":"` + event + `","tool_input":` + input + `}`
+		ev, err := Decode(strings.NewReader(body), "droid")
+		if err != nil || ev.Call == "" {
+			t.Fatalf("missing callback key for %s: %v", event, err)
+		}
+		return ev.Call
+	}
+	const original = `{"file_path":"a","new_str":"text","options":{"line":9007199254740992,"all":false}}`
+	pre := keyFor("PreToolUse", original)
+	for _, equivalent := range []string{
+		strings.Replace(original, "text", `te\u0078t`, 1),
+		`{"options":{"all":false,"line":9007199254740992},"new_str":"text","file_path":"a"}`,
+	} {
+		if keyFor("PostToolUse", equivalent) != pre {
+			t.Error("equivalent JSON input lost its pre-tool call")
+		}
+	}
+	if keyFor("PreToolUse", strings.Replace(original, "9007199254740992", "9007199254740993", 1)) == pre {
+		t.Error("distinct numeric tool arguments were rounded together")
+	}
+}
+
 func TestShell(t *testing.T) {
 	for _, tt := range []struct {
 		script, label string

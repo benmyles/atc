@@ -273,7 +273,14 @@ only. Verify the saved files, remaining claims, actual note recipients and
 applicable checks separately. A nonzero quick command can be intentional.
 A note with no inbox can be intentional too. Keep individual exercises
 separate from the ten team attempts and their score. See the
-[usability observations](../../docs/agent-usability.md).
+[first set of observations](../../docs/agent-usability.md) and the
+[operational exercises](../../docs/operations-usability.md).
+
+Individual signals also distinguish restore previews and applications,
+mount refusals, historical checks, resource releases and continued inbox
+pages. A refusal can be the expected result. Check the unchanged
+generation and the actual command outcome separately. In particular, a
+successful historical check can coexist with a failed workspace final.
 
 ### Public linter rehearsals
 

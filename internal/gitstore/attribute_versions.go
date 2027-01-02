@@ -1,7 +1,9 @@
 package gitstore
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 )
@@ -49,10 +51,30 @@ func (r *Repo) attributeVersion(path string) (string, error) {
 	return stamp(&st), nil
 }
 
+// DraftVersions records the draft paths themselves as well as the rules
+// used to compare their contents. Like AttributeVersions it uses metadata
+// only, includes absent paths and never follows a symlink.
+func (r *Repo) DraftVersions(paths []string) (map[string]string, error) {
+	versions, err := r.AttributeVersions(paths)
+	if err != nil {
+		return nil, err
+	}
+	for _, path := range paths {
+		if _, already := versions[path]; already {
+			continue
+		}
+		versions[path], err = r.attributeVersion(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return versions, nil
+}
+
 // CheckRestoreTracking verifies how the live checkout will interpret
 // restored files, including additions that have no prior bytes to check.
 // During a partial exchange an ancestor rule may itself be changing.
-// Defer those paths until the entire group has been installed.
+// Project the selected rules over the remaining live ones before writing.
 func (r *Repo) CheckRestoreTracking(files map[string]Captured, installed bool) error {
 	return r.checkTracking(files, installed, r.Root, "")
 }
@@ -73,6 +95,7 @@ func (r *Repo) checkTracking(files map[string]Captured, installed bool, dir, rev
 		return err
 	}
 	var paths []string
+	projectRules := false
 selectPaths:
 	for path, f := range files {
 		if f.OID == "" || f.OID == empty {
@@ -81,7 +104,11 @@ selectPaths:
 		if !installed {
 			for dir := parentPath(path); ; dir = parentPath(dir) {
 				if _, changes := files[filepath.Join(dir, ".gitattributes")]; changes {
-					continue selectPaths
+					if rev != "" {
+						continue selectPaths // checkpoint checks the complete candidate tree
+					}
+					projectRules = true
+					break
 				}
 				if dir == "" {
 					break
@@ -91,7 +118,12 @@ selectPaths:
 		paths = append(paths, path)
 	}
 	slices.Sort(paths)
-	tracked, err := attributes(dir, rev, paths, true)
+	var tracked map[string]bool
+	if projectRules {
+		tracked, err = r.restoreAttributes(paths, files)
+	} else {
+		tracked, err = attributes(dir, rev, paths, true)
+	}
 	if err != nil {
 		return err
 	}
@@ -104,4 +136,77 @@ selectPaths:
 		}
 	}
 	return nil
+}
+
+// A live nested override can agree with the old tree yet mask a selected
+// change to the parent rule. Ask Git about the post-restore rules before
+// the first exchange, including ignored rule files and info/attributes.
+// An empty index keeps a selected deletion from falling back to Git's
+// staged copy. Only attribute files are needed in the scratch directory.
+func (r *Repo) restoreAttributes(paths []string, files map[string]Captured) (map[string]bool, error) {
+	dir, err := r.scratchDir("atc-restore-attributes-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	seen := map[string]bool{}
+	for _, path := range paths {
+		if err := validateName(path); err != nil {
+			return nil, err
+		}
+		for parent := parentPath(path); ; parent = parentPath(parent) {
+			rule := filepath.Join(parent, ".gitattributes")
+			if seen[rule] {
+				break
+			}
+			seen[rule] = true
+			if err := r.stageRestoreRule(dir, rule, files); err != nil {
+				return nil, err
+			}
+			if parent == "" {
+				break
+			}
+		}
+	}
+	cmd := command{dir: dir, index: emptyAttributeIndex, input: nulNames(paths, "")}
+	args := []string{"--git-dir=" + r.GitDir, "--work-tree=" + dir, "check-attr", "-z", "--stdin"}
+	raw, err := cmd.run(append(args, ConversionAttributes()...)...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseAttributes(raw, paths, true)
+}
+
+func (r *Repo) stageRestoreRule(dir, rule string, files map[string]Captured) error {
+	var err error
+	f, selected := files[rule]
+	if !selected {
+		// Git reads the raw working file and ignores symlinked rules.
+		f, err = r.captureFile(rule, true, false, false)
+		if err != nil {
+			return err
+		}
+	}
+	if f.OID == "" || f.Mode == "120000" {
+		return nil
+	}
+	name := filepath.Join(dir, rule)
+	if err = os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+		return err
+	}
+	if selected {
+		// The durable proposal has no Data buffer during recovery.
+		if f.LFS != nil {
+			out, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+			if err != nil {
+				return err
+			}
+			return errors.Join(r.WriteLFS(*f.LFS, out), out.Close())
+		}
+		f.Data, err = r.Blob(f.OID)
+		if err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(name, f.Data, 0600)
 }

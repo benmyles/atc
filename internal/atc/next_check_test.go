@@ -163,3 +163,32 @@ func TestDoctorAndNextDetectMissingTaskPin(t *testing.T) {
 		t.Fatal(v)
 	}
 }
+
+func TestNextQuestionBeforeStart(t *testing.T) {
+	d := newLab(t, policy)
+	d.init()
+	d.ok("task", "add", "Chip", "--owner", "Artist", "--collaborator", "Copy")
+	d.ok("--as", "Planner", "task", "ask", "1", "Which color?")
+	d.ok("--as", "Planner", "task", "note", "1", "Approval. Use Lagoon.", "--to", "Artist")
+	for _, label := range []string{"Artist", "Copy"} {
+		for _, cmd := range [][]string{{"next", "--mine"}, {"status", "--mine"}, {"explain", "1"}} {
+			v := obj(list(d.ok(append([]string{"--as", label}, cmd...)...)["tasks"])[0])
+			next := v["next"].(string)
+			if v["blocker"] == nil || v["ready_for_review"] == true || strings.Contains(next, "start 1") {
+				t.Fatalf("question should prevent starting: %s", next)
+			}
+			for _, hint := range []string{"Which color?", "atc --as " + label + " inbox", "authorized", "atc --as " + label + " task answer 1"} {
+				if !strings.Contains(next, hint) {
+					t.Errorf("missing %q in %s", hint, next)
+				}
+			}
+		}
+	}
+	d.expect(coordination, "--as", "Artist", "start", "1")
+	d.ok("--as", "Artist", "task", "answer", "1", "Lagoon")
+	v := obj(list(d.ok("--as", "Artist", "next", "--mine")["tasks"])[0])
+	if v["blocker"] != nil || v["next"] != "atc --as Artist start 1" {
+		t.Fatal(v)
+	}
+	d.ok("--as", "Artist", "start", "1")
+}

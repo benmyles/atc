@@ -38,7 +38,11 @@ Ask workers to use `--to lead` for your default inbox. A note without
 handled notices with `atc inbox --ack SEQ`. A `task ask` blocks everyone
 on that task until `task answer`. For a handoff, have the worker release
 claims and name any drafts, failing checks and next step. A replacement
-worker needs a fresh native client.
+worker needs a fresh native client. If a worker stops unexpectedly,
+inspect `atc diff --task 12 --live` and `atc status`. Preserve the edits.
+After release or lease expiry, use `atc task assign 12 --to W2`.
+The new owner starts the task, reads each draft separately, then
+reclaims the reviewed group together with `claim --review`.
 
 ## Inspect and restack
 
@@ -70,7 +74,8 @@ needs fresh review. Check each changed tip again.
 
 ## Check the exact revisions
 
-Use profiles from `atc doctor`. A live `atc quick` includes concurrent edits.
+Use profiles from `atc doctor`. Run each required profile separately.
+`all` is one profile name. A live `atc quick` includes concurrent edits.
 With `[checks.all]`, run
 
 ```sh
@@ -91,11 +96,26 @@ use `wait_request` for active work. Confirm the selected revision,
 `input.final`, outcome, validity and current applicability. Report any
 exclusions or stale results separately.
 
+## Restore a revision
+
+Use `atc history --task 12` to find the checkpoint label. Inspect
+`atc show 12.3` alongside the current `atc diff --task 12`. To test
+old bytes without restoring, use `atc check PROFILE --checkpoint 12.3 --wait`.
+A historical pass gives no credit to a different current revision.
+
+When authorized, inspect `atc restore 12.3 --preview --json` and apply the
+reviewed plan with `atc restore 12.3 --apply PLAN`. This writes live files
+and appends a checkpoint. Verify the new tip and workspace again.
+If separate mounts prevent atomic replacement, stop and report the
+affected paths. Keep the checkout, state and any recovery files intact.
+After an interruption, inspect `atc recover --preview` before retrying.
+
 ## Delivery
 
-Review restore, export and publication separately. Obtain authorization
+Review export and publication separately. Obtain authorization
 for the specific destination and remote branch. For Git LFS, check
 `git_lfs` and `policy_issue` in doctor, keep private media in backups and
-inspect `lfs_objects` in each plan. If `pre_push_may_upload_history` is true,
+inspect `lfs_objects` in each plan. Check the LFS upload destination
+even when the Git remote looks correct. If `pre_push_may_upload_history` is true,
 review the hook and earlier public history. Upload can succeed even if a
 ref update fails. Inspect `atc recover --preview` before a new attempt.

@@ -113,6 +113,14 @@ func questionGuidance(id int) string {
 		"For nonblocking messages use atc task note %[1]d TEXT.", id)
 }
 
+func questionSummary(id int, action string) string {
+	verb := "opened"
+	if action == "answer" {
+		verb = "answered"
+	}
+	return fmt.Sprintf("Question %s on task %d. Review the current decision and blockers with atc explain %d.", verb, id, id)
+}
+
 func (s *State) directBlocker(t *Task) string {
 	if t.Landed {
 		return "task has already landed"
@@ -235,6 +243,7 @@ func (a *App) taskCommand(o options) (M, error) {
 			return nil, bad("supply nonempty UTF-8 text")
 		}
 		asking := o.pos[0] == "ask"
+		recipients := []string{}
 		guidance := fmt.Sprintf("Question on task %d answered. Use atc --as %s explain %d to check for other blockers.", id, a.worker, id)
 		if asking {
 			guidance = questionGuidance(id)
@@ -247,6 +256,7 @@ func (a *App) taskCommand(o options) (M, error) {
 			if asking {
 				if t.questionOpen() {
 					if t.Question == text {
+						guidance += fmt.Sprintf(" This question is already open. The original asker is unchanged and no new notice was sent. Follow up with atc --as %s task note %d TEXT --to LABEL.", a.worker, id)
 						return nil
 					}
 					return conflict("the existing question cannot be replaced. %s", s.blocker(t))
@@ -264,21 +274,27 @@ func (a *App) taskCommand(o options) (M, error) {
 			s.Epoch++
 			// The author may be outside the team or have handed off
 			// the task. Older questions have no recorded author.
-			recipients := t.recipients(a.worker, t.AskedBy)
-			action := "answered"
-			if asking {
-				action = "opened"
-				if len(recipients) == 0 {
-					guidance += fmt.Sprintf(" No other assignees were notified. Request a decision with atc --as %s task note %d TEXT --to LABEL.", a.worker, id)
-				}
+			recipients = t.recipients(a.worker, t.AskedBy)
+			detail := questionSummary(id, o.pos[0])
+			if len(recipients) != 0 {
+				guidance += " Notified " + strings.Join(recipients, ", ") + "."
+			} else if asking {
+				guidance += fmt.Sprintf(" No other assignees were notified. Request a decision with atc --as %s task note %d TEXT --to LABEL.", a.worker, id)
+			} else {
+				guidance += " No other recipients were notified."
 			}
-			detail := fmt.Sprintf("Question %s on task %d. Review the current decision and blockers with atc explain %d.", action, id, id)
+			if !asking && len(recipients) != 0 {
+				// The next question replaces both fields on the task. Keep
+				// the decision with each recipient's notice.
+				detail += fmt.Sprintf(" Question %q  Answer %q", t.Question, t.Answer)
+			}
 			return a.taskEvent(tx, o.pos[0], id, detail, recipients)
 		})
 		if err != nil {
 			return nil, err
 		}
-		return M{"id": id, "question_open": asking, "guidance": guidance, "_text": guidance + "\n"}, nil
+		return M{"id": id, "worker": a.worker, "recipients": recipients,
+			"question_open": asking, "guidance": guidance, "_text": guidance + "\n"}, nil
 	}
 	return nil, bad("task requires add, assign, note, ask, answer or list")
 }
@@ -589,16 +605,24 @@ func (a *App) assign(id int, to, note string, handoff bool) (M, error) {
 		if s.editing(id) {
 			return conflict("release claims on task %d before changing owners. Inspect the whole team's claims with atc --as %s explain %d and ask each holder to finish or release their work", id, a.worker, id)
 		}
-		for worker, se := range s.Sessions {
-			if se.Task == id {
-				delete(s.Sessions, worker)
-			}
-		}
 		old := t.Owner
 		t.Owner = to
 		t.Note = note
 		t.Done = false
 		t.Collaborators = slices.DeleteFunc(t.Collaborators, func(w string) bool { return w == to || w == old })
+		// A collaborator may already be bound to a native client, even
+		// when promoted to owner. Keep that binding, but fence off reads
+		// and claim attempts that began under the previous assignment.
+		for worker, se := range s.Sessions {
+			if se.Task != id {
+				continue
+			}
+			if t.allowed(worker) {
+				se.Generation = s.serial()
+			} else {
+				delete(s.Sessions, worker)
+			}
+		}
 		for _, d := range s.Drafts {
 			if d.Task == id {
 				d.Review = true
@@ -624,7 +648,19 @@ func (a *App) assign(id int, to, note string, handoff bool) (M, error) {
 		if s.dirty(id) {
 			detail += " After starting, use read FILE once per path, then claim --review FILE... for the group."
 		}
-		return a.event(tx, "handoff", id, detail, to)
+		if err := a.event(tx, "handoff", id, detail, to); err != nil {
+			return err
+		}
+		for _, worker := range t.recipients(to, old) {
+			if worker == a.worker {
+				continue
+			}
+			notice := fmt.Sprintf("Task %d now belongs to %s. Review the change with atc --as %s explain %d.", id, to, worker, id)
+			if err := a.event(tx, "handoff", id, notice, worker); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, err
@@ -754,6 +790,11 @@ func (a *App) events(o options) (M, error) {
 		if err = rows.Scan(&e.Seq, &e.At, &e.Worker, &e.Action, &e.Task, &e.Detail, &e.Recipient); err != nil {
 			return nil, err
 		}
+		// Only the addressed inbox shows the decision. Keep the project
+		// event stream at its previous level of detail.
+		if o.cmd == "events" && e.Action == "answer" {
+			e.Detail = questionSummary(e.Task, e.Action)
+		}
 		events = append(events, e)
 		after = e.Seq
 		detail := display(e.Detail)
@@ -766,8 +807,22 @@ func (a *App) events(o options) (M, error) {
 		}
 		fmt.Fprintf(&b, "%d  %-12s %-10s %s\n", e.Seq, e.Worker, e.Action, detail)
 	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// A replacement may have started since open. Close even a partial
+	// page before checking the binding so we see the latest snapshot
+	// without holding a writer reservation while listing notices.
+	if a.session != "" {
+		if _, err := a.load(); err != nil {
+			return nil, err
+		}
+	}
 	if more && o.cmd == "inbox" {
-		fmt.Fprintf(&b, "More unread messages. Continue with atc --as %s inbox --after %d\n", a.worker, after)
+		fmt.Fprintf(&b, "More unread messages. Continue with atc --as %s inbox --after %d --limit %d\n", a.worker, after, n)
 	}
 	if len(events) == 0 && o.cmd == "inbox" {
 		fmt.Fprintf(&b, "No unread notices for %s", a.worker)
@@ -780,5 +835,5 @@ func (a *App) events(o options) (M, error) {
 	if more && o.cmd == "events" && !o.has("watch") {
 		reply["_notice"] = fmt.Sprintf("More events available. Continue with atc --as %s events --after %d --limit %d\n", a.worker, after, n)
 	}
-	return reply, rows.Err()
+	return reply, nil
 }

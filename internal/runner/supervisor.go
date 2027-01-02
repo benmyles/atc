@@ -21,7 +21,9 @@ import (
 )
 
 type invocation struct {
-	Path, Dir     string
+	// Filesystem paths and environment values can contain non-UTF-8
+	// bytes. JSON strings would rewrite them before exec.
+	Path, Dir     []byte
 	Args          []string
 	Env           [][]byte
 	CPU, MemoryMB int
@@ -86,6 +88,9 @@ func Supervise() bool {
 	if len(result.Error) > 2048 {
 		result.Error = result.Error[:2048]
 	}
+	// A filesystem error or the length cap can leave invalid UTF-8.
+	// Normalize it before encoding so the report round-trips exactly.
+	result.Error = strings.ToValidUTF8(result.Error, "\ufffd")
 	// Missing/invalid reports are infrastructure failures to the caller.
 	_ = json.NewEncoder(out).Encode(result)
 	return true
@@ -113,14 +118,14 @@ func supervise(spec invocation, stop *os.File) execution {
 			return r
 		}
 	}
-	args := append([]string{spec.Path}, spec.Args...)
+	args := append([]string{string(spec.Path)}, spec.Args...)
 	if spec.MemoryMB > 0 {
 		// Apply the address-space limit only to the child. Applying it to
 		// this Go process could disable the reaper during an allocation.
 		args = append([]string{"/usr/bin/prlimit", fmt.Sprintf("--as=%d", int64(spec.MemoryMB)<<20), "--"}, args...)
 	}
 	cmd := exec.Command(args[0], args[1:]...)
-	cmd.Dir = spec.Dir
+	cmd.Dir = string(spec.Dir)
 	cmd.Env = make([]string, len(spec.Env))
 	for i, pair := range spec.Env {
 		cmd.Env[i] = string(pair)
@@ -350,14 +355,21 @@ func readSupervisorReport(r io.Reader) (execution, error) {
 	if len(data) > limit {
 		return unknown, errors.New("oversized report")
 	}
-	// Distinguish an absent exit field from a successful process. Never
-	// use values partially decoded before an error to decide cleanup.
-	reported := execution{ExitCode: -2}
+	var reported execution
 	if err := json.Unmarshal(data, &reported); err != nil {
 		return unknown, err
 	}
-	if reported.ExitCode < -1 || reported.NotStarted && (reported.Error == "" || reported.ExitCode != -1) ||
-		reported.Signal < 0 || reported.Signal != 0 && (reported.NotStarted || reported.ExitCode != -1) {
+	// This private pipe uses the same executable on both ends. Require
+	// its complete encoding, including zero-valued fields. A partial or
+	// duplicate status must never establish success or authorize cleanup.
+	encoded, err := json.Marshal(reported)
+	if err != nil || !bytes.Equal(bytes.TrimSpace(data), encoded) {
+		return unknown, errors.New("incomplete supervisor report")
+	}
+	if reported.ExitCode < -1 || reported.ExitCode > 255 || reported.ElapsedCPU < 0 || reported.PeakKB < 0 ||
+		reported.NotStarted && (reported.Error == "" || reported.ExitCode != -1 || reported.Orphans || reported.ElapsedCPU != 0 || reported.PeakKB != 0) ||
+		reported.Signal < 0 || reported.Signal != 0 && (reported.NotStarted || reported.ExitCode != -1) ||
+		reported.ExitCode == -1 && reported.Signal == 0 && reported.Error == "" {
 		return unknown, errors.New("incomplete or inconsistent process status")
 	}
 	return reported, nil
@@ -394,7 +406,7 @@ func quickCommand(root string, p Profile) (string, string, error) {
 	}
 	path := p.Command[0]
 	if !filepath.IsAbs(path) && strings.Contains(path, "/") {
-		path = filepath.Join(dir, path)
+		path = commandPath(dir, path)
 	}
 	path, err = exec.LookPath(path)
 	if err != nil {
@@ -418,7 +430,7 @@ func Quick(ctx context.Context, root string, cfg Config, stdout, stderr io.Write
 		}
 	}
 	env = append(env, "PWD="+dir, "GIT_OPTIONAL_LOCKS=0")
-	result, err := invoke(ctx, invocation{Path: path, Args: p.Command[1:], Dir: dir, Env: envBytes(env)}, p.Timeout, stdout, stderr, guards...)
+	result, err := invoke(ctx, invocation{Path: []byte(path), Args: p.Command[1:], Dir: []byte(dir), Env: envBytes(env)}, p.Timeout, stdout, stderr, guards...)
 	if err != nil {
 		return err
 	}
@@ -429,6 +441,12 @@ func Quick(ctx context.Context, root string, cfg Config, stdout, stderr io.Write
 		return &CommandError{ExitCode: result.ExitCode, Signal: result.Signal}
 	}
 	return nil
+}
+
+// Keep the original components for exec. Cleaning alias/../tool before
+// following a directory link can select an entirely different program.
+func commandPath(dir, relative string) string {
+	return dir + string(filepath.Separator) + relative
 }
 
 func workdir(root, cwd string) (string, error) {

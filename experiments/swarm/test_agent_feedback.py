@@ -76,6 +76,29 @@ class AgentFeedbackTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 summarize(job)
 
+    def test_individual_operation_signals_keep_the_team_categories_fixed(self):
+        cases = [
+            ("restore 1.2 --preview --json", "restore_preview",
+             "restore requires the checkout, target and private state on one mount"),
+            ("restore 1.2 --apply @private", "restore_apply",
+             "restore state and checkout must be on one mount"),
+        ]
+        for command, flag, error in cases:
+            for output in ["atc: " + error, json.dumps(dict(version=1, ok=False, error=dict(message=error)))]:
+                item = event("atc --json --as lead " + command, output)
+                self.assertEqual(individual_signals(item) - issues(item), {flag, "restore_mount_refused"})
+            item = event("atc " + command, "")
+            self.assertEqual(individual_signals(item) - issues(item), {flag})
+        for command, flag in [("inbox --limit 2 --after=4", "inbox_continuation"),
+                              ("release file --resource renderer", "resource_release"),
+                              ("check all --checkpoint 1.2 --wait", "historical_check")]:
+            item = event("atc --as=Test " + command, "")
+            self.assertEqual(individual_signals(item) - issues(item), {flag})
+        for command in ["release -- --resource", "restore --help && atc recover --preview",
+                        "help restore --apply", "inbox --afterwards", "check all\natc diff --checkpoint"]:
+            item = event("atc " + command, "")
+            self.assertEqual(individual_signals(item), issues(item))
+
     def test_individual_signals_do_not_classify_expected_failures_as_mistakes(self):
         for command, output, code, signal in [
             ("read old new", "atc: unexpected arguments for read", 2, "read_argument_count"),

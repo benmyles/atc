@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -425,18 +427,35 @@ func (r Repo) InspectCheckout(base string) (map[string]LFSObject, error) {
 	if len(objects) > 0 {
 		r.storage, err = r.LFSStorage()
 		if err != nil {
-			return nil, err
+			return objects, err
 		}
 	}
 	for o, paths := range mediaSources(objects) {
-		f, err := r.sourceLFS(paths, o, "", false)
+		err := o.writeStored(r.storage, io.Discard, false)
 		if err == nil {
-			err = o.copy(io.Discard, f)
-			f.Close()
+			continue
 		}
-		if err != nil && (r.Store == "" || r.WriteLFS(o, io.Discard) != nil) {
-			return objects, fmt.Errorf("%w. Git LFS object %s for %q missing or corrupt. Fetch or restore the object and retry", ErrUnsupportedCheckout, o.OID, paths[0])
+		if errors.Is(err, os.ErrNotExist) {
+			// An expanded copy can supply a pruned object. A live stub
+			// usually has a different size, so keep the missing media error.
+			if f, e := r.expandedSource(paths, o, ""); e == nil {
+				e = o.copy(io.Discard, f)
+				f.Close()
+				if e == nil {
+					continue
+				}
+			}
 		}
+		if r.Store != "" {
+			private := r.WriteLFS(o, io.Discard)
+			if private == nil {
+				continue
+			}
+			if !errors.Is(private, os.ErrNotExist) {
+				err = private
+			}
+		}
+		return objects, mediaInputError(paths[0], o, err)
 	}
 	return objects, nil
 }
@@ -447,7 +466,7 @@ func (r Repo) InspectCheckout(base string) (map[string]LFSObject, error) {
 func (r *Repo) CheckSettings() error {
 	data, err := (command{dir: r.Root}).run("config", "--null", "--get-regexp", `^(core\.(ignorecase|sparsecheckout|autocrlf)|`+driverPattern+")$")
 	if exited(err, 1) {
-		return r.checkLocalAttributes()
+		return r.checkLocalAttributes(nil)
 	}
 	if err != nil {
 		return err
@@ -478,13 +497,14 @@ func (r *Repo) CheckSettings() error {
 			return fmt.Errorf("%w setting %s", ErrUnsupportedCheckout, key)
 		}
 	}
-	return r.checkLocalAttributes()
+	return r.checkLocalAttributes(nil)
 }
 
 // The shared Git directory can override every attribute source, including
 // an empty tree. Avoid a full path scan for the common case with no local
-// overrides. Allow harmless attributes such as language and diff hints.
-func (r *Repo) checkLocalAttributes() error {
+// overrides. A nil selection checks tracked paths in every view. An
+// explicit selection also covers new paths before their first write.
+func (r *Repo) checkLocalAttributes(paths []string) error {
 	info, err := os.Lstat(filepath.Join(r.CommonDir, "info", "attributes"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -502,27 +522,39 @@ func (r *Repo) checkLocalAttributes() error {
 	if err != nil {
 		return err
 	}
-	head, err := r.Head()
-	if err != nil {
-		return err
+	var head string
+	var raw []byte
+	if paths == nil {
+		head, err = r.Head()
+		if err != nil {
+			return err
+		}
+		// A staged deletion must not hide a committed rule or its payload.
+		raw, err = (command{dir: r.Root}).run("ls-files", "-z", "--cached", "--with-tree="+head)
+		if err != nil {
+			return err
+		}
+		paths, err = records(raw)
+		if err != nil {
+			return err
+		}
+	} else {
+		raw = nulNames(paths, "")
 	}
-	// A staged deletion must not hide a committed rule or its payload.
-	raw, err := (command{dir: r.Root}).run("ls-files", "-z", "--cached", "--with-tree="+head)
-	if err != nil {
-		return err
-	}
-	paths, err := records(raw)
-	if err != nil {
-		return err
-	}
-	tracked, err := attributes(r.Root, source, paths, true)
+	tracked, err := r.treeAttributes(r.Root, source, paths)
 	if err != nil || len(paths) == 0 {
 		return err
 	}
-	if len(tracked) != 0 {
-		return fmt.Errorf("%w. Git LFS requires versioned attributes", ErrUnsupportedCheckout)
+	for _, path := range paths {
+		if tracked[path] {
+			return localLFSRule(path)
+		}
 	}
 	return r.checkMaskedFilters(head, paths, raw)
+}
+
+func localLFSRule(path string) error {
+	return fmt.Errorf("%w. Git info/attributes enables Git LFS for %q. Keep tracking rules in versioned .gitattributes files", ErrUnsupportedCheckout, path)
 }
 
 // An empty tree cannot distinguish !filter from an absent rule. Ask Git
@@ -553,33 +585,32 @@ func (r *Repo) checkMaskedFilters(head string, paths []string, raw []byte) error
 		{filepath.Join(r.GitDir, "index"), []string{"--cached"}},
 		{emptyAttributeIndex, nil},
 	} {
+		if head == "" && len(view.options) > 0 {
+			continue // CheckPaths needs only the live rules.
+		}
 		cmd := command{dir: r.Root, index: view.index, input: raw}
 		args := []string{"--git-dir=" + dir, "--work-tree=" + r.Root, "check-attr", "-z", "--stdin"}
 		args = append(args, view.options...)
-		out, err := cmd.run(append(args, ConversionAttributes()...)...)
+		out, err := cmd.run(append(args, "filter")...)
 		if err != nil {
 			return err
 		}
-		plain, err := ParseAttributes(out, paths, false)
+		plain, err := parseAttributeReport(out, paths, []string{"filter"}, false)
 		if err != nil {
 			return err
 		}
-		if len(plain) == 0 {
-			continue
+		// A local macro definition can also activate a versioned pattern
+		// that does nothing in the empty tree or without the override.
+		effective, err := queryAttributes(cmd, paths, false, view.options...)
+		if err != nil {
+			return err
 		}
-		candidates := make([]string, 0, len(plain))
 		for _, path := range paths {
-			if plain[path] {
-				candidates = append(candidates, path)
-			}
-		}
-		effective, err := queryAttributes(cmd, candidates, false, view.options...)
-		if err != nil {
-			return err
-		}
-		for _, path := range candidates {
-			if !effective[path] {
+			if plain[path] && !effective[path] {
 				return fmt.Errorf("%w. Git info/attributes masks the Git LFS filter for %q", ErrUnsupportedCheckout, path)
+			}
+			if !plain[path] && effective[path] {
+				return localLFSRule(path)
 			}
 		}
 	}
@@ -652,7 +683,59 @@ func nulNames(paths []string, prefix string) []byte {
 // Git sees an empty index without creating any temporary files.
 const emptyAttributeIndex = "/proc/self/fd/atc-empty-index"
 
+// Git repeats each path for every requested attribute. A tree listing
+// well below maxResponse can produce a much larger attribute report.
+const attributeBatchSize = 4096
+
+// ReadTreeAttributes checks an immutable tree using the caller's Git
+// environment. Every batch must pass before any tracking data is returned.
+func ReadTreeAttributes(source string, paths []string, run func([]byte, ...string) ([]byte, error)) (map[string]bool, error) {
+	if !validOID(source) {
+		return nil, errors.New("expected a full Git object ID for attribute lookup")
+	}
+	tracked := map[string]bool{}
+	args := append([]string{"check-attr", "-z", "--stdin", "--source=" + source}, ConversionAttributes()...)
+	for batch := range slices.Chunk(paths, attributeBatchSize) {
+		raw, err := run(nulNames(batch, ""), args...)
+		if err != nil {
+			return nil, err
+		}
+		part, err := ParseAttributes(raw, batch, true)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(tracked, part)
+	}
+	return tracked, nil
+}
+
+func (r *Repo) treeAttributes(dir, source string, paths []string) (map[string]bool, error) {
+	if dir != r.Root || len(paths) <= attributeBatchSize {
+		return attributes(dir, source, paths, true)
+	}
+	// Git reads the shared override even with --source. Reject an edit
+	// across batches, including a new override in a linked checkout.
+	common := Repo{Root: r.CommonDir}
+	before, err := common.attributeVersion("info/attributes")
+	if err != nil {
+		return nil, err
+	}
+	tracked, err := attributes(dir, source, paths, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := common.CheckFileVersion("info/attributes", before); err != nil {
+		return nil, fmt.Errorf("local Git info/attributes changed during inspection: %w", err)
+	}
+	return tracked, nil
+}
+
 func attributes(dir, source string, paths []string, strict bool) (map[string]bool, error) {
+	if strict && source != "" {
+		return ReadTreeAttributes(source, paths, func(in []byte, args ...string) ([]byte, error) {
+			return (command{dir: dir, input: in}).run(args...)
+		})
+	}
 	if source != "" {
 		return queryAttributes(command{dir: dir}, paths, strict, "--source="+source)
 	}
@@ -666,12 +749,18 @@ func queryAttributes(cmd command, paths []string, strict bool, options ...string
 	}
 	args := append([]string{"check-attr", "-z", "--stdin"}, options...)
 	cmd.input = nulNames(paths, "")
-	args = append(args, ConversionAttributes()...)
+	names := ConversionAttributes()
+	if !strict {
+		// Live and staged comparisons need only the filter. Keep each
+		// observation in one query against the mutable rules.
+		names = []string{"filter"}
+	}
+	args = append(args, names...)
 	raw, err := cmd.run(args...)
 	if err != nil {
 		return nil, err
 	}
-	return ParseAttributes(raw, paths, strict)
+	return parseAttributeReport(raw, paths, names, strict)
 }
 
 func ConversionAttributes() []string {
@@ -679,8 +768,11 @@ func ConversionAttributes() []string {
 }
 
 func ParseAttributes(raw []byte, paths []string, strict bool) (map[string]bool, error) {
+	return parseAttributeReport(raw, paths, ConversionAttributes(), strict)
+}
+
+func parseAttributeReport(raw []byte, paths, names []string, strict bool) (map[string]bool, error) {
 	tracked := map[string]bool{}
-	names := ConversionAttributes()
 	fields, err := records(raw)
 	if err != nil {
 		return nil, err
@@ -689,8 +781,10 @@ func ParseAttributes(raw []byte, paths []string, strict bool) (map[string]bool, 
 		return nil, errors.New("incomplete Git attribute report")
 	}
 	for i := 0; i < len(fields); i += 3 {
-		path, name, value := fields[i], fields[i+1], fields[i+2]
-		if path != paths[i/(3*len(names))] || name != names[(i/3)%len(names)] {
+		// Keep the caller's string as a map key so a single tracked file
+		// cannot retain an entire batch response.
+		path, name, value := paths[i/(3*len(names))], fields[i+1], fields[i+2]
+		if fields[i] != path || name != names[(i/3)%len(names)] {
 			return nil, errors.New("unexpected path in Git attribute report")
 		}
 		if value == "unspecified" || value == "unset" {
@@ -733,6 +827,9 @@ func (r *Repo) CheckPaths(paths []string) error {
 		return fmt.Errorf("ignored path %q cannot be claimed", strings.TrimPrefix(recs[0], "./"))
 	}
 	if !exited(err, 1) {
+		return err
+	}
+	if err := r.checkLocalAttributes(paths); err != nil {
 		return err
 	}
 	_, err = attributes(r.Root, "", paths, true)

@@ -25,6 +25,8 @@ func TestGitWritesInInspectionCommands(t *testing.T) {
 		`git diff --output="patch file"`, `git log "--output=$patch"`, `git show --output="$patch"`,
 		`git hash-object -'w' sample`, "git hash-object --path -- -w sample",
 		"env -u GIT_DIR git add .", "env -C repo git lfs track", `env GIT_DIR="$repo" git add .`,
+		`git --attr-source=$commit status`, `git --git-dir="$root"/$suffix status`,
+		`git --work-tree="$root" "$verb"`, `git --attr-source="$(git add .)" status`,
 	} {
 		if _, blocked, _, err := inspectShell(command, false); err != nil || !blocked {
 			t.Errorf("allowed %q", command)
@@ -71,6 +73,19 @@ func TestGitInspectionAndHelpOnly(t *testing.T) {
 		"git bundle verify ../history.bundle", "git tag -n", "git tag -n9 --list v1",
 		"git submodule --quiet status", "git submodule -q status --recursive",
 		"git branch --help", "git commit -h", "git -C repo checkout --help",
+		"git hook -h", "git hook --help",
+		"git lfs -h", "git-lfs -h", "git show-index", "git stripspace --strip-comments",
+		"git archive -l", "git archive --list", "git --list-cmds=main",
+		"git tag --verify v1", "git tag -v v1 v2", "git tag -v -- v1",
+		"git archive -h", "git maintenance --help", "git pack-refs -h",
+		"git merge-file -h", "git update-ref --help", "git format-patch -h", "git request-pull --help",
+		"git --attr-source HEAD check-attr filter -- data.bin",
+		`git --attr-source="$commit" check-attr filter -- data.bin`,
+		`git --git-dir="$root/.git" --work-tree="$root" status`,
+		"git branch -il 'M*'", "git branch -ql", "git tag -ln1", "git tag -lin2 'V*'",
+		"git symbolic-ref -q --short -- HEAD",
+		"git config -f.git/config --list", "git config -lz", "git config -zl",
+		"git config --show-names --list", "git lfs -v", "git-lfs -v",
 	}
 	writes := []string{
 		"git sparse-checkout set src", "git bundle create history.bundle --all",
@@ -78,9 +93,24 @@ func TestGitInspectionAndHelpOnly(t *testing.T) {
 		"git tag -n9 new-tag", "git branch -n", "git submodule --quiet update",
 		"git submodule -q init", "git alias --help", "git commit --help=false",
 		"git checkout -- --help", "git commit -h && git add .",
+		"git hook run pre-push", "git hook --help=false", "git hook -h && git hook run pre-push",
+		"git archive --list -o out", "git archive --output=out HEAD", "git archive -l HEAD",
+		"git --list-cmds=main add .", "git lfs -h pull", "git-lfs -h install",
+		"git branch -v new", "git tag -v -d v1", "git tag --verify -f v1", "git branch --verify new",
+		"git maintenance run", "git pack-refs --all", "git merge-file a b c",
+		"git update-ref refs/heads/other HEAD", "git format-patch HEAD^", "git request-pull -h extra",
+		"git --attr-source HEAD add data.bin", `git --attr-source="$commit" lfs track`,
+		`git --git-dir="$root/.git" --work-tree="$root" checkout main`,
+		"git branch -i new", "git branch -q new", "git branch -ild main",
+		"git tag -i new", "git tag -ln1 -d v1", "git tag -lna v1",
+		"git symbolic-ref -- HEAD refs/heads/new",
+		"git config -f.git/config user.name value", "git config -fz user.name value",
+		"git config --show-names --unset user.name", "git lfs -v install", "git-lfs -v track",
 	}
 	for _, bin := range []string{"git lfs ", "git-lfs "} {
-		for _, verb := range []string{"fetch", "install", "pull", "checkout", "push", "migrate", "untrack", "lock", "fsck"} {
+		for _, verb := range []string{"fetch", "install", "pull", "checkout", "push", "migrate", "untrack", "lock", "fsck",
+			"clean", "smudge", "filter-process", "standalone-file", "dedup", "ext",
+			"post-checkout", "post-commit", "post-merge", "pre-push"} {
 			reads = append(reads, bin+verb+" --help", bin+verb+" -h")
 			writes = append(writes, bin+verb, bin+verb+" --help=false", bin+verb+" -- --help")
 		}

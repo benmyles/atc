@@ -136,6 +136,12 @@ func TestInboxCanReachEveryUnreadNotice(t *testing.T) {
 	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "atc --as B inbox --after "+cursor) {
 		t.Fatal("missing next page command", err)
 	}
+	cmd = exec.Command(d.bin, "--as", "B", "inbox", "--after", cursor, "--limit", "1")
+	cmd.Env, cmd.Dir = d.env, d.root
+	want := fmt.Sprintf("atc --as B inbox --after %.0f --limit 1", messages[0]["seq"])
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), want) {
+		t.Errorf("expected continuation %q, got %q, %v", want, out, err)
+	}
 	d.expect(usage, "--as", "B", "inbox", "--ack", cursor, "--limit", "1")
 	d.expect(usage, "--as", "B", "inbox", "--ack", cursor, "--after", "0")
 	if all := taskNoteEvents(d.ok("--as", "B", "inbox", "--limit", "1000")); len(all) != 102 {
@@ -144,6 +150,105 @@ func TestInboxCanReachEveryUnreadNotice(t *testing.T) {
 	d.ok("--as", "B", "inbox", "--ack", cursor)
 	if len(taskNoteEvents(d.ok("--as", "B", "inbox", "--limit", "1000"))) != 101 {
 		t.Fatal("acknowledgment affected the wrong number of messages")
+	}
+}
+
+func TestInboxKeepsAnswerWhenAnotherQuestionOpens(t *testing.T) {
+	d := newLab(t, policy)
+	d.init()
+	d.ok("task", "add", "API", "--owner", "A", "--collaborator", "B")
+	d.native("client", "PreToolUse", "Bash", "start", M{"command": "atc --as B start 1"}, false)
+	d.ok("--as", "B", "start", "1")
+	const question = "How should we format the date?"
+	const answer = "Use ISO dates.\n\x1b[2J Keep \"UTC\"."
+	d.ok("--as", "Planner", "task", "ask", "1", question)
+	cursor := fmt.Sprint(d.ok("events")["after"])
+	d.ok("--as", "A", "task", "answer", "1", answer)
+	d.ok("--as", "A", "task", "ask", "1", "Which field is optional?")
+	for _, worker := range []string{"Planner", "B"} {
+		page := d.ok("--as", worker, "inbox", "--after", cursor, "--limit", "1")
+		if actionCount(page, "answer") != 1 {
+			t.Fatalf("missing answer for %s: %v", worker, page)
+		}
+		detail := obj(list(page["events"])[0])["detail"].(string)
+		if !strings.Contains(detail, strconv.Quote(question)) || !strings.Contains(detail, strconv.Quote(answer)) {
+			t.Errorf("lost decision in %s inbox: %q", worker, detail)
+		}
+	}
+	cmd := exec.Command(d.bin, "--as", "B", "inbox", "--after", cursor, "--limit", "1")
+	cmd.Dir, cmd.Env = d.root, d.env
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), strconv.Quote(answer)) || bytes.ContainsRune(out, '\x1b') {
+		t.Errorf("unsafe or missing answer: %q %v", out, err)
+	}
+	public := encode(d.ok("events", "--after", cursor))
+	reminder := d.native("client", "PostToolUse", "Read", "read", M{"file_path": "auth"}, false)
+	if !strings.Contains(reminder, "answer") || !strings.Contains(public, "Question answered") {
+		t.Error("missing answer summary", reminder, public)
+	}
+	for _, text := range []string{public, reminder, encode(d.ok("inbox"))} {
+		if strings.Contains(text, question) || strings.Contains(text, "ISO dates") {
+			t.Errorf("decision text outside the intended inboxes: %q", text)
+		}
+	}
+}
+
+func TestRepeatedQuestionReportsDeliveryWithoutReplacingAsker(t *testing.T) {
+	d := newLab(t, policy)
+	d.init()
+	d.ok("task", "add", "review", "--owner", "A", "--collaborator", "B")
+	ask := func(worker string) M {
+		return d.ok("--as", worker, "task", "ask", "1", "Which contract?")
+	}
+	if first := ask("Planner"); first["worker"] != "Planner" || fmt.Sprint(first["recipients"]) != "[A B]" {
+		t.Error("missing delivery confirmation", first)
+	}
+	before := d.ok("events")["after"]
+	for _, worker := range []string{"Planner", "Observer"} {
+		retry := ask(worker)
+		guide := fmt.Sprint(retry["guidance"])
+		if retry["worker"] != worker || encode(retry["recipients"]) != "[]" ||
+			!strings.Contains(guide, "already open") || !strings.Contains(guide, "atc --as "+worker+" task note 1 TEXT --to LABEL") {
+			t.Errorf("unclear retry from %s: %v", worker, retry)
+		}
+	}
+	if d.ok("events")["after"] != before {
+		t.Fatal("duplicate question sent notices")
+	}
+	answer := d.ok("--as", "B", "task", "answer", "1", "Use v2")
+	if answer["worker"] != "B" || fmt.Sprint(answer["recipients"]) != "[A Planner]" || actionCount(d.ok("--as", "Observer", "inbox"), "answer") != 0 {
+		t.Error("answer went to the wrong recipients", answer)
+	}
+}
+
+func TestInboxRechecksSessionBeforeReturningPage(t *testing.T) {
+	d := newLab(t, policy)
+	d.init()
+	d.ok("task", "add", "review", "--owner", "A")
+	token := d.ok("--as", "A", "start", "1")["session"].(string)
+	t.Setenv("ATC_STATE_DIR", filepath.Dir(d.state))
+	a, err := discover(d.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.close()
+	a.worker, a.session = "A", token
+	if err = a.open(); err != nil {
+		t.Fatal(err)
+	}
+	// Another client takes over between opening the project and
+	// listing notices. Its messages belong to the new session.
+	current := d.ok("--as", "A", "start", "1", "--new")["session"].(string)
+	cursor := fmt.Sprint(d.ok("events")["after"])
+	d.ok("task", "note", "1", "new session only")
+	d.ok("task", "note", "1", "more work")
+	for _, cmd := range []string{"inbox", "events"} {
+		page, err := a.events(options{cmd: cmd, flags: map[string][]string{"limit": {"1"}, "after": {cursor}}})
+		if exit(err) != coordination || page != nil {
+			t.Errorf("returned %s to a replaced session: %v", cmd, err)
+		}
+	}
+	if page := d.ok("--as", "A", "--session", current, "inbox"); len(taskNoteEvents(page)) != 2 {
+		t.Fatal("replacement could not see its note")
 	}
 }
 

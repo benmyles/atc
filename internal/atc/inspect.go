@@ -234,6 +234,9 @@ func (a *App) inspect(o options) (M, error) {
 		if t.Tip == "" {
 			return nil, missing("no checkpoint on task %d. Use atc diff --task %d --live for its edits or atc --as %s diff --mine for yours", id, id, a.worker)
 		}
+		if _, err = a.taskCheckpoint(t); err != nil {
+			return nil, err
+		}
 		if len(paths) == 0 {
 			paths = nil
 		} else {
@@ -504,7 +507,9 @@ func (e Evidence) label() string {
 	if !e.Current && !e.Final {
 		result += " (historical)"
 	}
-	if e.NewerDraft {
+	if e.NewerDraft && e.Passed && e.Task != 0 {
+		result += " (" + newerDraftNote + ")"
+	} else if e.NewerDraft {
 		result += " +draft"
 	}
 	return result
@@ -556,6 +561,9 @@ func (a *App) status(o options) (M, error) {
 		if s, e = a.read(tx); e != nil {
 			return e
 		}
+		if e = checkActiveEvidence(tx); e != nil {
+			return e
+		}
 		if receipts, e = latest(tx); e != nil {
 			return e
 		}
@@ -602,9 +610,23 @@ func (a *App) status(o options) (M, error) {
 	cfg, configErr := runner.Load(a.repo.Root)
 	workspace := []Evidence{}
 	views := map[int]*TaskView{}
+	checkpointIssues := map[int]string{}
 	unblocks := s.dependentCounts()
 	for _, t := range s.Tasks {
 		v := &TaskView{Task: t, Claims: []string{}, Drafts: []string{}, Evidence: []Evidence{}, Blocker: s.blocker(t)}
+		// The workspace can still name a retained tip after losing the
+		// record of the parent that its author reviewed. Never display
+		// that patch as the task's own contribution.
+		review := o.cmd == "review" && (only == 0 || only == t.ID)
+		if t.Tip != "" && (!t.Landed || review) {
+			if _, e := a.taskCheckpoint(t); e != nil {
+				if review {
+					return nil, e
+				}
+				checkpointIssues[t.ID] = e.Error()
+				v.Blocker = first(v.Blocker, e.Error())
+			}
+		}
 		for _, c := range s.Claims {
 			if c.Task == t.ID {
 				v.Claims = append(v.Claims, c.Path)
@@ -643,6 +665,11 @@ func (a *App) status(o options) (M, error) {
 	}
 	for _, r := range receipts {
 		e := evidence(s, r, drift, dirty, cfg)
+		for id, issue := range checkpointIssues {
+			if e.Members[id] != "" {
+				e.Outdated = first(e.Outdated, issue)
+			}
+		}
 		if slices.Contains(broken, r.Input.Commit) {
 			e.Outdated = "missing private pin or objects"
 		}
@@ -670,6 +697,12 @@ func (a *App) status(o options) (M, error) {
 	for _, id := range order {
 		v := views[id]
 		v.Next = first(v.Blocker, drift, operation)
+		if !v.Landed && v.questionOpen() {
+			// The worker can read notices and record an authorized decision
+			// before starting. Keep both commands under the caller's label.
+			v.Next = fmt.Sprintf("Task %[1]d is blocked. Open question %[2]q. Before starting, read atc --as %[3]s inbox. "+
+				"If authorized, use atc --as %[3]s task answer %[1]d TEXT. Otherwise wait for the decision.", id, v.Question, a.worker)
+		}
 		if v.Next == "" {
 			switch {
 			case (len(v.Claims) > 0 || dirty[id] || v.Tip == "") && v.Owner != "" && !v.allowed(a.worker):

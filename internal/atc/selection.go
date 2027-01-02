@@ -105,6 +105,13 @@ func (a *App) selectInputs(o options, s *State) ([]Input, []string, error) {
 	var untested []string
 	switch kind {
 	case "workspace":
+		// The generation records the tips, but not their reviewed parents
+		// or operations. Finals check these in verifyHistory below.
+		if !common.Final {
+			if err = a.verifyCheckpointRows(s, false); err != nil {
+				return nil, nil, err
+			}
+		}
 		common.Commit = s.Integration
 		common.Members = s.members()
 		inputs = append(inputs, common)
@@ -429,6 +436,16 @@ func (a *App) applicable(s *State, r Receipt) string {
 	}
 	if r.Input.Final {
 		return a.fingerprintDrift(s, r.Input)
+	}
+	// current has already matched these members to the selected tips.
+	// Limit the audit to this input so an unrelated damaged checkpoint
+	// does not invalidate independent task evidence.
+	selected := &State{Project: s.Project, Tasks: make(map[int]*Task, len(r.Input.Members))}
+	for id := range r.Input.Members {
+		selected.Tasks[id] = s.Tasks[id]
+	}
+	if err := a.verifyCheckpointRows(selected, false); err != nil {
+		return err.Error()
 	}
 	if err := a.checkBase(s); err != nil {
 		return err.Error()

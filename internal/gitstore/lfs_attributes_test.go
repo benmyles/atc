@@ -3,9 +3,12 @@ package gitstore
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -54,6 +57,107 @@ func TestRejectLocalGitLFSMasks(t *testing.T) {
 	f.write(".git/info/attributes", "*.bin !filter\n")
 	if err := f.repo.CheckSettings(); !errors.Is(err, ErrUnsupportedCheckout) {
 		t.Error("staged deletion concealed a local override on HEAD")
+	}
+}
+
+func TestLFSLocalOverrideBeforeClaim(t *testing.T) {
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			f := newFixture(t, format)
+			f.write(".gitattributes", "[attr]asset filter=lfs -text\n*.bin asset\n")
+			f.git("add", ".gitattributes")
+			f.git("commit", "-qm", "rules before first asset")
+			f.discover()
+			f.init()
+			r := f.repo
+			index := read(t, filepath.Join(r.GitDir, "index"))
+			const path = "art/new asset.bin"
+			for _, rule := range []string{"*.bin !filter", "*.bin -filter", "[attr]asset -filter"} {
+				f.write(".git/info/attributes", rule+"\n")
+				must(t, r.CheckSettings()) // no tracked file matches yet
+				err := r.CheckPaths([]string{"auth", path})
+				if !errors.Is(err, ErrUnsupportedCheckout) || !strings.Contains(err.Error(), "info/attributes") || !strings.Contains(err.Error(), path) {
+					t.Errorf("missed local mask %q for new path: %v", rule, err)
+				}
+			}
+			f.write(".git/info/attributes", "*.dat filter=lfs -text\n")
+			if err := r.CheckPaths([]string{"art/new.dat"}); !errors.Is(err, ErrUnsupportedCheckout) || !strings.Contains(err.Error(), "info/attributes") {
+				t.Errorf("missed local tracking of an ordinary addition: %v", err)
+			}
+			f.write(".git/info/attributes", "*.bin -diff\n")
+			must(t, r.CheckPaths([]string{path}))
+			if !bytes.Equal(index, read(t, filepath.Join(r.GitDir, "index"))) {
+				t.Fatal("changed live index")
+			}
+			f.write(path, "expanded asset")
+			f.checkpoint(f.base, path)
+		})
+	}
+}
+
+func TestLFSLocalMacroCannotActivateTracking(t *testing.T) {
+	f := newFixture(t, "sha1")
+	f.write(".gitattributes", "[attr]asset -filter\nauth asset\n")
+	f.git("add", ".gitattributes")
+	f.git("commit", "-qm", "ordinary file with a macro")
+	f.discover()
+	f.write(".git/info/attributes", "[attr]asset filter=lfs -text\n")
+	if err := f.repo.CheckSettings(); !errors.Is(err, ErrUnsupportedCheckout) || !strings.Contains(err.Error(), "info/attributes") {
+		t.Errorf("accepted a local macro activating Git LFS on an ordinary file: %v", err)
+	}
+	f.write(".git/info/attributes", "[attr]asset -diff\n")
+	f.init()
+}
+
+func TestLFSTreeAttributeBatches(t *testing.T) {
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			f := newFixture(t, format)
+			f.write(".gitattributes", "*.bin filter=lfs -text\n*.unsupported ident\n")
+			f.git("add", ".gitattributes")
+			f.git("commit", "-qm", "versioned attributes")
+			f.discover()
+			paths := make([]string, attributeBatchSize+1)
+			for i := range paths {
+				paths[i] = fmt.Sprintf("assets/%d.txt", i)
+			}
+			paths[0] = "assets/first.bin"
+			paths[attributeBatchSize] = "assets/last.bin"
+			calls := 0
+			run := func(in []byte, args ...string) ([]byte, error) {
+				calls++
+				return (command{dir: f.root, input: in}).run(args...)
+			}
+			got, err := ReadTreeAttributes(f.base, paths, run)
+			must(t, err)
+			if calls != 2 || !maps.Equal(got, map[string]bool{"assets/first.bin": true, "assets/last.bin": true}) {
+				t.Fatalf("wrong tracking across %d batches: %v", calls, got)
+			}
+			paths[attributeBatchSize] = "assets/last.unsupported"
+			if partial, err := ReadTreeAttributes(f.base, paths, run); !errors.Is(err, ErrUnsupportedCheckout) || partial != nil {
+				t.Fatalf("lost failure in final batch or returned partial tracking: %v", err)
+			}
+		})
+	}
+}
+
+func TestLFSTreeAttributeBatchesRejectChangedOverride(t *testing.T) {
+	f := newFixture(t, "sha1")
+	f.write(".git/info/attributes", "*.bin -diff\n")
+	git, err := exec.LookPath("git")
+	must(t, err)
+	// An override installed after Git reads the first batch invalidates
+	// the complete observation, even if each invocation succeeds.
+	script := "#!/bin/sh\n'" + strings.ReplaceAll(git, "'", "'\\''") + "' \"$@\" || exit $?\nprintf '*.bin -filter\\n' > .git/info/attributes\n"
+	must(t, os.WriteFile(filepath.Join(f.dir, "git"), []byte(script), 0700))
+	t.Setenv("PATH", f.dir+":"+os.Getenv("PATH"))
+	paths := make([]string, attributeBatchSize+1)
+	for i := range paths {
+		paths[i] = fmt.Sprintf("file-%d.bin", i)
+	}
+	got, err := f.repo.treeAttributes(f.root, f.base, paths)
+	if err == nil || !strings.Contains(err.Error(), "info/attributes") || got != nil {
+		t.Fatalf("accepted inconsistent attribute observations: %v", err)
 	}
 }
 

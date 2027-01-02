@@ -110,7 +110,7 @@ prepare=["stall"]
 `)
 	pin := f.pin()
 	orphan := f.run(pin, "orphan")
-	if orphan.Valid || !strings.Contains(orphan.Diagnostic, "background") {
+	if orphan.Valid || !strings.Contains(orphan.Diagnostic, "background") || !strings.Contains(orphan.Validation, "background") {
 		t.Fatalf("orphan: %+v", orphan)
 	}
 	waitExited(t, waitPID(t, filepath.Join(gate, "orphan")))
@@ -294,7 +294,7 @@ command=["sh","-ec","head -c 250000 /dev/zero"]
 	}
 	var got Result
 	must(t, json.Unmarshal([]byte(read(t, result)), &got))
-	if got.Valid || got.Outcome != "passed" || !strings.Contains(got.Diagnostic, "file too large") {
+	if got.Valid || got.Outcome != "passed" || !strings.Contains(got.Diagnostic, "file too large") || !strings.Contains(got.Validation, "file too large") {
 		t.Fatalf("file size failure: %+v", got)
 	}
 	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)

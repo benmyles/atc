@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,7 @@ import (
 
 // Build a fresh environment instead of trying to enumerate all Git,
 // language server, credential, and package override variables to remove.
-func environment(root, home string, names []string) (map[string]string, error) {
+func defaultEnvironment(root, home string) map[string]string {
 	paths := []string{}
 	seen := map[string]bool{}
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
@@ -27,7 +28,9 @@ func environment(root, home string, names []string) (map[string]string, error) {
 			continue
 		}
 		abs, err := filepath.EvalSymlinks(dir)
-		if err != nil || within(abs, root) || seen[abs] {
+		// Resolving a symlink can introduce a PATH separator, turning
+		// one safe directory into multiple unchecked search locations.
+		if err != nil || strings.ContainsRune(abs, filepath.ListSeparator) || within(abs, root) || seen[abs] {
 			continue
 		}
 		if fi, err := os.Stat(abs); err != nil || !fi.IsDir() {
@@ -61,6 +64,14 @@ func environment(root, home string, names []string) (map[string]string, error) {
 			}
 		}
 	}
+	return env
+}
+
+func environment(root, home string, names []string) (map[string]string, error) {
+	return forwardSettings(root, defaultEnvironment(root, home), names)
+}
+
+func forwardSettings(root string, env map[string]string, names []string) (map[string]string, error) {
 	for _, name := range names {
 		if value, ok := os.LookupEnv(name); ok {
 			if refersToLive(value, root) {
@@ -246,7 +257,8 @@ func (r Recipe) runtimeID() (string, error) {
 		tools = append(tools, s.Command[0])
 		names = append(names, s.Env...)
 	}
-	env, err := environment(r.Root, "<private>", names)
+	defaults := defaultEnvironment(r.Root, "<private>")
+	env, err := forwardSettings(r.Root, maps.Clone(defaults), names)
 	if err != nil {
 		return "", err
 	}
@@ -273,11 +285,31 @@ func (r Recipe) runtimeID() (string, error) {
 		}
 		parts = append(parts, name, identity)
 	}
-	for _, pair := range [][2]string{{"MISE_CONFIG_DIR", "config.toml"}, {"RUSTUP_HOME", "settings.toml"}} {
-		if base := env[pair[0]]; base != "" {
-			fi, err := os.Stat(filepath.Join(base, pair[1]))
-			if err == nil {
-				parts = append(parts, pair[0], version(fi))
+	// A setting can override a default in just one command. For example,
+	// explicitly forwarding an unset RUSTUP_HOME removes it for the check
+	// while the installer still consumes the implicit toolchain directory.
+	inherited := map[string]string{}
+	recordDefaults := func(forwarded []string) {
+		for k, v := range defaults {
+			if x, ok := env[k]; (!ok || x != v) && !slices.Contains(forwarded, k) {
+				inherited[k] = v
+			}
+		}
+	}
+	recordDefaults(r.Env)
+	for _, step := range r.Prepare {
+		recordDefaults(step.Env)
+	}
+	if len(inherited) != 0 {
+		parts = append(parts, "inherited", environmentID(inherited))
+	}
+	for _, settings := range []map[string]string{env, inherited} {
+		for _, pair := range [][2]string{{"MISE_CONFIG_DIR", "config.toml"}, {"RUSTUP_HOME", "settings.toml"}} {
+			if base := settings[pair[0]]; base != "" {
+				fi, err := os.Stat(filepath.Join(base, pair[1]))
+				if err == nil {
+					parts = append(parts, pair[0], version(fi))
+				}
 			}
 		}
 	}

@@ -59,6 +59,66 @@ func TestReconcileKeepsSourceOfNewPointerInReleasedDraft(t *testing.T) {
 	d.assertGen(1)
 }
 
+func TestReconcileRechecksDraftBeforeRetiringOrigin(t *testing.T) {
+	for _, to := range []string{"other", "art/move.bin", "art/move.ptr"} {
+		t.Run(to, func(t *testing.T) {
+			d := newLab(t, policy)
+			d.put("art/.gitattributes", "*.bin filter=lfs -text\n")
+			d.git("add", "art/.gitattributes")
+			d.git("commit", "-qm", "asset rules")
+			d.init()
+			d.start("A", 1)
+			d.start("B", 2)
+			const from, data = "source", "uncommitted\n"
+			gen := 0
+			attributeChange := to == "art/move.ptr"
+			if attributeChange {
+				d.commit("A", "art/retained.bin", data)
+				gen++
+			}
+			d.ok("--as", "A", "claim", from)
+			d.put(from, data)
+			d.ok("--as", "A", "read", from)
+			if err := os.Remove(filepath.Join(d.root, from)); err != nil {
+				t.Fatal(err)
+			}
+			d.ok("--as", "A", "release")
+			d.ok("--as", "B", "claim", to)
+			d.put(to, "unrelated\n")
+			d.ok("--as", "B", "release")
+			if attributeChange {
+				// The ordinary text will refer to A's bytes only after a
+				// rule change, without another write to the draft itself.
+				d.put(to, examplePointer(data))
+			}
+			plan := d.ok("reconcile", "--preview")
+			if obj(obj(plan["review"])["reconcile"])["retire_draft_origins"] == nil {
+				t.Fatal("fixture needs a resolved source")
+			}
+			r := d.pausedCommand("history-in-transaction", func() {
+				if attributeChange {
+					d.put("art/.gitattributes", "*.bin filter=lfs -text\n*.ptr filter=lfs -text\n")
+				} else {
+					d.put(to, data)
+				}
+			}, "reconcile", "--apply", plan["plan"].(string))
+			if r.err != nil || r.code != coordination || !strings.Contains(string(r.output), "draft") {
+				t.Fatalf("reconciliation retired a newly matching source: %s %v", r.output, r.err)
+			}
+			d.assertGen(gen)
+			fresh := d.ok("reconcile", "--preview")
+			if obj(obj(fresh["review"])["reconcile"])["retire_draft_origins"] != nil {
+				t.Fatal("lost the new match")
+			}
+			d.ok("reconcile", "--apply", fresh["plan"].(string))
+			d.ok("--as", "B", "read", to)
+			d.ok("--as", "B", "claim", "--review", to)
+			d.expect(coordination, "--as", "B", "checkpoint", "--preview")
+			d.assertGen(gen + 1)
+		})
+	}
+}
+
 // Moving a draft across the tracking boundary gives the same live bytes a
 // different Git blob ID. Reconciliation must keep the original observation.
 func TestReconcilePreservesLFSDraftOrigin(t *testing.T) {

@@ -68,6 +68,14 @@ using the reviewed rules on both sides of a file exchange. A pointer
 and its payload can have identical lengths. Check the representation and
 the content of both installed and displaced files during recovery.
 
+Batch immutable tree attribute queries by path count, checking every
+response against its requested names. Reject a changed local override
+across batches. Compare mutable working and staged filters in one query
+per view. Before returning a restore plan, check the mount IDs of the
+state, checkout and affected targets, including existing parents of
+absent files. Recheck live tracking rules before writing and recording
+the restore.
+
 ## Checkpoint admission
 
 For every selected path `p`, compare entries including absence, file type, executable mode and content. Support ordinary files and the standard Git LFS projection. Detect the unsupported cases before taking ownership.
@@ -122,6 +130,9 @@ Both files must return under one claim generation and the unselected
 copy must still match the reviewed file. A late matching edit or a later
 read cannot establish that the files existed together. Keep ordinary
 tracked deletions and replacements subject to the move checks.
+Recheck any matching retained source and its applicable attribute files
+at checkpoint admission, even when that source is outside the selected
+delta. An unrelated edit with different contents can proceed.
 
 A moved draft may leave an unchanged source path. Include it in the
 review, lease reservation, baseline checks and live identity checks,
@@ -183,6 +194,10 @@ Check local and advertised remote branch names for parent and child
 conflicts before worktree creation and publication respectively. A later
 race can still reject the update after an LFS upload. Never retry an
 unconfirmed push solely because the branch has the old value.
+Check any local tracking update that Git can perform as part of the
+push. Require a direct destination under `refs/remotes/`. Bind the
+local Git LFS upload destination separately, including settings from
+the reviewed `.lfsconfig`, and verify it before transferring media.
 
 Keep export local. Suppress LFS downloads during `read-tree` and check
 the ordinary media cache before an index refresh can write it. A

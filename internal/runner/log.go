@@ -44,6 +44,13 @@ func newLog(state, name string, limit int64) (*commandLog, error) {
 	return &commandLog{file: f, left: limit, line: 1}, nil
 }
 
+// Keep absolute log line numbers, but never attribute a later failure to
+// an earlier successful installer's diagnostics.
+func (l *commandLog) beginCommand() {
+	l.action = 0
+	l.prefix = l.prefix[:0]
+}
+
 func (l *commandLog) Write(p []byte) (int, error) {
 	total := len(p)
 	if int64(total) > l.left {
@@ -71,6 +78,9 @@ func (l *commandLog) Write(p []byte) (int, error) {
 		l.line++
 		l.prefix = l.prefix[:0]
 		p = tail
+	}
+	if l.action != 0 {
+		l.line += bytes.Count(p, []byte{'\n'})
 	}
 	return total, nil
 }
@@ -106,6 +116,23 @@ type protectedOutput struct {
 	log     *commandLog
 	values  map[byte][][]byte
 	pending []byte
+}
+
+// The installer and check share a log and an installation, even when they
+// receive different settings. Protect values from all phases without adding
+// any of those settings to another command's environment.
+func (r Recipe) protectLog(log *commandLog) *protectedOutput {
+	settings := map[string]string{}
+	add := func(names []string) {
+		for _, name := range names {
+			settings[name] = os.Getenv(name)
+		}
+	}
+	add(r.Env)
+	for _, step := range r.Prepare {
+		add(step.Env)
+	}
+	return protected(log, settings)
 }
 
 func protected(log *commandLog, env map[string]string) *protectedOutput {

@@ -3,6 +3,7 @@
 package clients
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -181,10 +182,14 @@ func Decode(r io.Reader, host string) (Event, error) {
 		if e.Host == "droid" && e.Call == "" && p.Message != "" && e.Session != "" {
 			// Droid can omit tool_use_id. Distinguish two edits to the
 			// same file within one message without retaining the edits.
+			// Decode nested objects and escaped strings before hashing.
+			// Keep numbers exact, even when larger than float64 can hold.
 			var input struct {
-				Args map[string]json.RawMessage `json:"tool_input"`
+				Args map[string]any `json:"tool_input"`
 			}
-			if json.Unmarshal(b, &input) != nil {
+			decoder := json.NewDecoder(bytes.NewReader(b))
+			decoder.UseNumber()
+			if decoder.Decode(&input) != nil {
 				return e, errors.New("invalid Droid tool input")
 			}
 			args, _ := json.Marshal(input.Args)

@@ -118,6 +118,34 @@ func TestConflictingSupervisorSignals(t *testing.T) {
 	}
 }
 
+func TestFailureLineIdentifiesFailingCommand(t *testing.T) {
+	f := newFixture(t, "sha1", `[prepare.ready]
+command=["sh","-ec","echo '0 errors'; echo installed; touch installed"]
+outputs=["installed"]
+[prepare.failed]
+command=["sh","-ec","echo starting; echo 'error installing'; exit 2"]
+outputs=["missing"]
+[checks.test]
+command=["sh","-ec","echo started; echo 'test failed'; exit 1"]
+prepare=["ready"]
+[checks.install]
+command=["true"]
+prepare=["ready","failed"]
+[checks.silent]
+command=["false"]
+prepare=["ready"]
+`)
+	pin := f.pin()
+	for _, tc := range []struct {
+		name string
+		line int
+	}{{"test", 4}, {"install", 4}, {"silent", 0}} {
+		if got := f.run(pin, tc.name); got.FailureLine != tc.line || got.ExitCode <= 0 {
+			t.Errorf("%s points to line %d, want %d: %+v", tc.name, got.FailureLine, tc.line, got)
+		}
+	}
+}
+
 func TestPinnedAndLiveFailureContext(t *testing.T) {
 	f := newFixture(t, "sha1", `[quick]
 command=["sh","-c","kill -TERM $$"]

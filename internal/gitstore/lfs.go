@@ -182,7 +182,7 @@ func (r *Repo) revisionObjects(dir, rev string) (map[string]LFSObject, error) {
 		return nil, nil
 	}
 	sort.Strings(paths)
-	tracked, err := attributes(dir, rev, paths, true)
+	tracked, err := r.treeAttributes(dir, rev, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -216,18 +216,33 @@ func (r *Repo) LFSStorage() (string, error) {
 // lfs.storage supplied by the caller. Delivery uses ordinary Git configuration
 // while private inspection and capture deliberately ignore global settings.
 func (r *Repo) ResolveLFSStorage(name string) (string, error) {
+	// Reject ambiguous settings before cleaning ".." components. Git LFS
+	// can strip trailing spaces from a setting when reading Git config.
+	if strings.ContainsAny(name, "\x00\r\n") || strings.HasSuffix(name, " ") {
+		return "", fmt.Errorf("%w. Remove line breaks and trailing spaces from lfs.storage", ErrUnsupportedCheckout)
+	}
 	if name == "" {
 		name = "lfs"
 	}
 	if !filepath.IsAbs(name) {
 		name = filepath.Join(r.CommonDir, name)
 	}
-	if !filepath.IsAbs(name) || name != filepath.Clean(name) || strings.ContainsAny(name, "\x00\r\n") {
-		return "", errors.New("invalid Git LFS storage directory")
+	// Git LFS joins "objects" to this directory. Compare the same
+	// normalized path for both absolute and relative settings.
+	name = filepath.Clean(name)
+	if !filepath.IsAbs(name) {
+		return "", fmt.Errorf("%w. Invalid Git LFS storage directory", ErrUnsupportedCheckout)
 	}
 	live := within(r.Root, name) && !within(r.CommonDir, name) || within(filepath.Join(name, "objects"), r.Root)
 	if live || r.Store != "" && r.Store != r.Root && (within(r.Store, name) || within(name, r.Store)) {
-		return "", errors.New("configured Git LFS storage overlaps the checkout or private store. Review lfs.storage")
+		return "", fmt.Errorf("%w. Configured Git LFS storage overlaps the checkout or private store. Review lfs.storage", ErrUnsupportedCheckout)
+	}
+	// A cache rooted at the Git directory shares its "objects" directory
+	// with Git. A cache below refs makes Git parse media files as refs.
+	for _, dir := range []string{r.CommonDir, r.GitDir} {
+		if dir != "" && (name == dir || within(filepath.Join(dir, "objects"), name) || within(filepath.Join(dir, "refs"), name)) {
+			return "", fmt.Errorf("%w. Git LFS storage overlaps Git objects or refs. Choose a separate lfs.storage directory", ErrUnsupportedCheckout)
+		}
 	}
 	return name, nil
 }
@@ -437,6 +452,10 @@ func (r *Repo) sourceLFS(paths []string, o LFSObject, identity string, stub bool
 			return nil, err
 		}
 	}
+	return r.expandedSource(paths, o, identity)
+}
+
+func (r *Repo) expandedSource(paths []string, o LFSObject, identity string) (*os.File, error) {
 	// Only import can offer alternatives. An edited file may have exactly
 	// the right size. Check its contents before ruling out later copies.
 	// The caller always verifies the chosen descriptor while streaming it.
@@ -475,9 +494,16 @@ func (r *Repo) openMediaFile(path string, o LFSObject, identity string) (*os.Fil
 func (r *Repo) retainLFS(source *Repo, paths []string, o LFSObject, identity string, stub bool) error {
 	err := o.install(r.media(), true, func() (*os.File, error) { return source.sourceLFS(paths, o, identity, stub) })
 	if err != nil {
-		return fmt.Errorf("%w. Git LFS object %s for %q is missing or invalid. Fetch or restore the matching object before retrying: %v", ErrUnsupportedCheckout, o.OID, paths[0], err)
+		return mediaInputError(paths[0], o, err)
 	}
 	return nil
+}
+
+func mediaInputError(path string, o LFSObject, err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w. Git LFS object %s for %q is missing. Fetch or restore the matching object and retry", ErrUnsupportedCheckout, o.OID, path)
+	}
+	return fmt.Errorf("%w. Cannot verify Git LFS object %s for %q (%v). Inspect the object and lfs.storage", ErrUnsupportedCheckout, o.OID, path, err)
 }
 
 // ExportLFS copies exactly one reviewed object into the ordinary cache.

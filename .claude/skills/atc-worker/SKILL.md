@@ -12,9 +12,17 @@ same literal `--as W1` on every call.
 
 ## Start and inspect
 
-Run `atc --as W1 start 12` **by itself** before editing. If you lack an
-assignment, inspect `atc --as W1 next --mine` and ask the lead. A stopped
-or replaced native client needs a fresh session. For a deliberate takeover
+**Resolve an open question before starting.** If the task is waiting
+for a decision, read `atc --as W1 explain 12` and `atc --as W1 inbox`
+first. You can do both without starting. If authorized, run
+`atc --as W1 task answer 12 "DECISION"`. Otherwise notify the decision
+maker and wait. An inbox acknowledgement leaves the question open.
+
+For an unblocked assignment, run `atc --as W1 start 12` **by itself**
+before editing. To find your assignment, use `atc --as W1 next --mine`
+and ask the lead if needed.
+
+A stopped or replaced native client needs a fresh session. For a takeover
 use `start 12 --new` as the fresh client's first labeled command, after
 the old worker releases its claims.
 
@@ -28,8 +36,10 @@ atc --as W1 status --mine
 assigned label if different. Without `--to`, only other task members
 receive the note. A solo task can record it with no recipients.
 Check the confirmation. Use `task ask` only to block everyone on the task
-until an answer. Acknowledge a handled notice with `inbox --ack SEQ`.
-If `inbox --json` has `more`, pass its `after` value to `inbox --after SEQ`.
+until an answer. For a paged inbox use `inbox --limit N --json`. While
+`more` is true, pass the returned `after` to `inbox --after SEQ --limit N --json`.
+Acknowledge just the handled notice with `inbox --ack SEQ` using that
+event's sequence. A page cursor can refer to a different notice.
 
 ## Claim before editing
 
@@ -59,7 +69,10 @@ edits intact. Notify the lead.
 Check the lease in `status --mine` and run `atc --as W1 renew` before expiry.
 
 For Git LFS, edit the expanded asset. Check with the lead before replacing
-a pointer. Claim the rules and all conversions together. A conversion that
+a pointer. Claim the rules and all conversions together. For one new
+asset, a rule such as `/clip.bin filter=lfs diff=lfs merge=lfs -text`
+in its directory's `.gitattributes` can keep the selection narrow.
+Preserve existing rules and review which files match. A conversion that
 keeps the same Git blob and mode needs separate base review. Inspect the
 asset and the pointer SHA-256 and size in the diff. Above 64 MiB, `read`
 can report `content_omitted` and LFS metadata in JSON.
@@ -77,7 +90,10 @@ Use `quick` if configured. It sees concurrent edits. Preserve diagnostics
 and notify the owner of an unrelated failure. Review the full diff.
 Use the single checkpoint command when locally authorized. Select both
 paths for a move. Included claims are released automatically. Reclaim
-before further edits. Releasing unsaved changes leaves drafts.
+before further edits. Releasing unsaved changes leaves drafts. For
+scripted selections, check the list before running the command. Omitting
+all paths can save all changed claims. A bare trailing `--` with no
+selection is rejected.
 
 **If the assignment requires two-step approval**, skip the single save
 above. Use the same paths and working directory both times. Save the JSON
@@ -101,11 +117,23 @@ A stale plan needs a new diff and preview. Never shorten an approval ID.
 
 ## Verify and finish
 
-Use `atc --as W1 check all --task 12 --wait` to check the saved task
-when `[checks.all]` exists. For a failed check use `logs REQUEST` and
+Run `atc --as W1 check PROFILE --task 12 --wait` once per required
+profile listed by `start`. Use `all` only for a configured `[checks.all]`.
+For a failed check use `logs REQUEST` and
 `receipt REQUEST`. Use the request ID, even when several requests share a
 job. A silent check can have an empty log. The receipt shows the outcome,
 input validity and whether it still applies.
+
+**For a partial handoff**, checkpoint only the finished files. A passing
+check covers that saved revision. Review `status --mine`, then release the
+remaining files and manual reservations. For example, if both are held,
+
+```sh
+atc --as W1 release src/later.ts --resource build
+atc --as W1 handoff 12 --to W2 --note "Review src/later.ts and finish its tests"
+```
+
+Leave the task open. Notify the lead separately with `task note`.
 
 When the whole task is finished and its claims and drafts are resolved,
 coordinate with any collaborators and run `atc --as W1 done` without an ID.

@@ -8,7 +8,6 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/benmyles/atc/internal/gitstore"
@@ -56,17 +55,7 @@ func (j *journal) prepare(i int, c Change, started bool) (step, error) {
 		if !exact(c.Before, old) {
 			return item, fmt.Errorf("%q changed since restore preview", c.Path)
 		}
-		parent, a, err := j.walk(c.Path, nil, false)
-		if err != nil {
-			return item, err
-		}
-		if parent >= 0 {
-			defer unix.Close(parent)
-		}
-		if parent < 0 && c.Before.OID != "" {
-			return item, errors.New("parent changed during preflight")
-		}
-		mode, err := permissions(parent, c)
+		a, mode, err := j.checkDestination(c)
 		if err != nil {
 			return item, err
 		}
@@ -322,8 +311,7 @@ func apply(r *gitstore.Repo, op string, changes []Change, hook func(string, int)
 	}
 	defer j.close()
 	j.fault = hook
-	changes = slices.Clone(changes)
-	slices.SortFunc(changes, func(a, b Change) int { return strings.Compare(a.Path, b.Path) })
+	changes = sortedChanges(changes)
 	if err = validate(r, changes); err != nil {
 		return err
 	}
@@ -469,8 +457,7 @@ func InspectForCommit(r *gitstore.Repo, operation string, changes []Change) (*In
 }
 
 func (j *journal) inspectedSteps(r *gitstore.Repo, operation string, changes []Change) ([]step, error) {
-	changes = slices.Clone(changes)
-	slices.SortFunc(changes, func(a, b Change) int { return strings.Compare(a.Path, b.Path) })
+	changes = sortedChanges(changes)
 	if err := validate(r, changes); err != nil {
 		return nil, err
 	}

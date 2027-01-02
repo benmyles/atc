@@ -212,13 +212,7 @@ func (j *job) attributes(commit string, paths []string) (map[string]bool, error)
 	if len(paths) == 0 {
 		return nil, nil
 	}
-	names := []byte(strings.Join(paths, "\x00") + "\x00")
-	args := []string{"check-attr", "--source=" + commit, "-z", "--stdin"}
-	data, err := j.git(names, append(args, gitstore.ConversionAttributes()...)...)
-	if err != nil {
-		return nil, err
-	}
-	return gitstore.ParseAttributes(data, paths, true)
+	return gitstore.ReadTreeAttributes(commit, paths, j.git)
 }
 
 func attributeRules(files map[string]gitstore.Entry) map[string]gitstore.Entry {
@@ -304,7 +298,7 @@ func (j *job) clean(kept []string) error {
 }
 
 func (j *job) checkout() error {
-	kept, err := j.reusable()
+	kept, err := j.reuseCandidates()
 	if err != nil {
 		return err
 	}
@@ -358,6 +352,9 @@ func (j *job) checkout() error {
 		}
 	}
 	j.slot.Revision = j.req.Commit
+	if err := j.confirmReuse(); err != nil {
+		return err
+	}
 	j.slot.Metadata, err = metadata(j.repo)
 	if err != nil {
 		return err

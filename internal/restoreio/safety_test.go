@@ -165,6 +165,12 @@ func TestCrossMountRefusal(t *testing.T) {
 		defer os.RemoveAll(dir)
 		r := *f.r
 		r.Store = filepath.Join(dir, "objects.git")
+		if err = Preflight(&r, g); !errors.Is(err, errMount) {
+			t.Fatalf("expected read-only preview refusal, got %v", err)
+		}
+		if _, err = os.Stat(filepath.Join(dir, "restore")); !os.IsNotExist(err) {
+			t.Fatal("mount preview wrote a restore journal")
+		}
 		err = Apply(&r, op, g)
 		if err == nil || !strings.Contains(err.Error(), "one mount") {
 			t.Fatalf("expected early mount refusal, got %v", err)

@@ -159,8 +159,8 @@ func (s *State) checkMoveRelease(selected []*Claim, moves map[string]*draftMove)
 
 // Only correlate an unambiguous pair of paths held by the same worker for
 // the same task and released together. Ordinary tracked moves already have
-// their deletion and addition. Also return potential sources which
-// would disappear from the drafts without a matching destination.
+// their deletion and addition. Keep every ambiguous source for review,
+// even if a replacement now occupies its original path.
 func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Captured) (map[string]*draftMove, map[string][]draftOrigin) {
 	if len(claims) < 2 || len(s.DraftOrigins) == 0 {
 		return nil, nil
@@ -204,7 +204,7 @@ func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Captured
 	refs := map[string]int{}
 	pairs := map[[2]string]*draftMove{}
 	moves := map[string]*draftMove{}
-	sourcesAtBaseline := map[string][]draftOrigin{}
+	matchedSources := map[string][]draftOrigin{}
 	for k, from := range sources {
 		to := destinations[k]
 		if len(to) == 0 {
@@ -215,8 +215,8 @@ func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Captured
 		// destination participated in this release.
 		for i := range from {
 			m := &from[i]
-			if m.To == "" && live[m.From].Entry == s.Claims[m.From].Baseline {
-				sourcesAtBaseline[m.From] = append(sourcesAtBaseline[m.From], m.Origin)
+			if m.To == "" {
+				matchedSources[m.From] = append(matchedSources[m.From], m.Origin)
 			}
 			if m.To != "" && slices.Contains(to, m.To) {
 				moves[m.From], moves[m.To] = m, m
@@ -249,14 +249,14 @@ func (s *State) releasedMoves(claims []*Claim, live map[string]gitstore.Captured
 	for _, m := range pairs {
 		// One fingerprint can have a unique destination while another
 		// fingerprint of this source still matches several candidates.
-		if len(sourcesAtBaseline[m.From]) > len(m.origins()) {
+		if len(matchedSources[m.From]) > len(m.origins()) {
 			continue
 		}
 		if refs[m.From] == 1 && refs[m.To] == 1 && moves[m.From] == nil && moves[m.To] == nil {
 			moves[m.From], moves[m.To] = m, m
 		}
 	}
-	return moves, sourcesAtBaseline
+	return moves, matchedSources
 }
 
 func (s *State) checkMoveClaim(d *Draft, captured map[string]gitstore.Captured, worker string) error {
@@ -273,6 +273,9 @@ func (s *State) checkMoveClaim(d *Draft, captured map[string]gitstore.Captured, 
 	_, hasFrom := captured[m.From]
 	_, hasTo := captured[m.To]
 	if !hasFrom || !hasTo {
+		if d.MoveGroup != 0 {
+			return nil // reviewMoveGroups names every missing member
+		}
 		return conflict("draft move needs review of both %q and %q. Run atc --as %s read -- FILE for each path, even an absent source. Inspect both and reclaim together with atc --as %s claim --review -- SOURCE DESTINATION", m.From, m.To, worker, worker)
 	}
 	return nil
@@ -395,7 +398,14 @@ func (s *State) groupInterruptedMoves(scope []*Claim, live map[string]gitstore.C
 		if path != m.From || ending[m.From] == ending[m.To] {
 			continue
 		}
-		sources[m.From] = m.origins()
+		// One lease survives. Keep the known link with it so its next
+		// release can restore the pair even after a destination edit.
+		from, to := s.Claims[m.From], s.Claims[m.To]
+		group := s.serial()
+		from.MoveGroup, to.MoveGroup = group, group
+		from.MoveOrigins = m.origins()
+		from.Move, to.Move = m, m
+		delete(sources, m.From)
 		delete(moves, m.From)
 		delete(moves, m.To)
 	}
@@ -436,6 +446,23 @@ func (s *State) groupInterruptedMoves(scope []*Claim, live map[string]gitstore.C
 			}
 		}
 	}
+}
+
+// When the surviving lease ends, the reviewed move and the group
+// requirement can coexist. Neither lease can pass to the next holder
+// until both drafts have been read together.
+func (s *State) finishInterruptedPair(c *Claim) {
+	if c.MoveGroup == 0 || c.Move == nil {
+		return
+	}
+	link := *c.Move
+	from, to := s.Drafts[link.From], s.Drafts[link.To]
+	if from == nil || to == nil || from.MoveGroup != c.MoveGroup || to.MoveGroup != c.MoveGroup ||
+		to.Observed.OID == "" || to.Observed.OID == to.Baseline.OID {
+		return
+	}
+	link.TargetOID = to.Observed.OID
+	from.Move, to.Move = &link, &link
 }
 
 // Report incomplete groups before requesting fresh reads. The caller

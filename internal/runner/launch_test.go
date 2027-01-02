@@ -17,7 +17,7 @@ func TestFailedLaunchConfirmsShutdownInWriterLock(t *testing.T) {
 	must(t, err)
 	defer w.Close()
 	id := strings.Repeat("a", 32)
-	r, err := invoke(context.Background(), invocation{Path: filepath.Join(dir, "absent"), Dir: dir, Writer: id}, 5, io.Discard, io.Discard, w)
+	r, err := invoke(context.Background(), invocation{Path: []byte(filepath.Join(dir, "absent")), Dir: []byte(dir), Writer: id}, 5, io.Discard, io.Discard, w)
 	if err == nil || !r.NotStarted || r.ExitCode != -1 {
 		t.Fatalf("missing confirmation: %+v %v", r, err)
 	}
@@ -59,11 +59,87 @@ command=["atc-test-formatter"]
 	}
 }
 
+func TestRelativeCommandThroughDirectoryLink(t *testing.T) {
+	f := newFixture(t, "sha1", `[quick]
+command=["./alias/../tool"]
+[prepare.web]
+command=["./alias/../tool","install"]
+outputs=["installed"]
+inputs=["src/main.txt"]
+[checks.all]
+prepare=["web"]
+command=["./alias/../tool","check"]
+`)
+	f.write("actual/sub/file", "tracked")
+	must(t, os.Symlink("actual/sub", filepath.Join(f.root, "alias")))
+	tool := func(name, value string) {
+		f.write(name, "#!/bin/sh\ncase $1 in install) echo "+value+" >installed;; check) cat installed; echo "+value+";; *) echo "+value+";; esac\n")
+		must(t, os.Chmod(filepath.Join(f.root, name), 0755))
+	}
+	tool("tool", "wrong")
+	for _, value := range []string{"first", "second"} {
+		tool("actual/tool", value)
+		q := f.pin()
+		cfg, err := Load(f.root)
+		must(t, err)
+		var out strings.Builder
+		must(t, Quick(context.Background(), f.root, cfg, &out, io.Discard))
+		if out.String() != value+"\n" {
+			t.Errorf("quick ran a different executable: %q", out.String())
+		}
+		r := f.pass(q, "all")
+		if got := read(t, r.Log); got != value+"\n"+value+"\n" || len(r.Prepared) != 1 {
+			t.Errorf("pinned commands resolved incorrectly or reused a stale alias: %q, prepared %v", got, r.Prepared)
+		}
+	}
+}
+
+func TestExactExecutablePathBytes(t *testing.T) {
+	f := newFixture(t, "sha1", `[quick]
+command=["fixture-tool"]
+[checks.all]
+command=["fixture-tool"]
+`)
+	q := f.pin()
+	dir := t.TempDir()
+	for suffix, value := range map[string]string{"\xfe": "expected", "\ufffd": "wrong"} {
+		path := filepath.Join(dir, suffix, "fixture-tool")
+		write(t, path, "#!/bin/sh\necho "+value+"\n")
+		must(t, os.Chmod(path, 0755))
+	}
+	t.Setenv("PATH", filepath.Join(dir, "\xfe")+":"+os.Getenv("PATH"))
+	cfg, err := Load(f.root)
+	must(t, err)
+	var out strings.Builder
+	must(t, Quick(context.Background(), f.root, cfg, &out, io.Discard))
+	if out.String() != "expected\n" {
+		t.Error("quick ran an alias with different bytes")
+	}
+	if r := f.pass(q, "all"); read(t, r.Log) != "expected\n" {
+		t.Error("supervisor ran a different tool from the one it fingerprinted")
+	}
+}
+
 func TestMissingOrPartialSupervisorReportRemainsAmbiguous(t *testing.T) {
-	for _, text := range []string{"", "{}", "null", `{"NotStarted":true,`, `{"NotStarted":true,"ExitCode":0}`, `{"ExitCode":0} garbage`} {
+	for _, text := range []string{
+		"", "{}", "null", `{"NotStarted":true,`, `{"NotStarted":true,"ExitCode":0}`,
+		`{"ExitCode":0} garbage`, `{"ExitCode":0}`, `{"ExitCode":-1,"Error":"failed","NotStarted":true}`,
+	} {
 		result, err := readSupervisorReport(strings.NewReader(text))
 		if err == nil || result.NotStarted || result.ExitCode != -1 {
 			t.Errorf("accepted incomplete result %q as %+v (%v)", text, result, err)
+		}
+	}
+	for _, broken := range []execution{
+		{ExitCode: 256},
+		{ExitCode: -1},
+		{ExitCode: -1, NotStarted: true, Orphans: true, Error: "startup failure"},
+		{ExitCode: 0, PeakKB: -1},
+	} {
+		data, err := json.Marshal(broken)
+		must(t, err)
+		if result, err := readSupervisorReport(strings.NewReader(string(data))); err == nil || result.NotStarted || result.ExitCode != -1 {
+			t.Errorf("accepted inconsistent status %+v", broken)
 		}
 	}
 	want := execution{ExitCode: -1, NotStarted: true, Error: "missing program"}

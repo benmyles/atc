@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const Version = "0.2.6"
+const Version = "0.2.7"
 const (
 	assertion    = 1
 	usage        = 2
@@ -170,6 +170,16 @@ func parse(args []string) (options, error) {
 			return o, bad("arguments must be UTF-8")
 		}
 		if token == "--" {
+			// An empty shell array after -- must not turn a scoped save,
+			// lease operation or installation into its broader default.
+			if i+1 == len(args) && len(o.pos) == 0 && !o.has("resource") {
+				switch o.cmd {
+				case "checkpoint", "release", "renew":
+					return o, o.syntax("empty file selection after --. List exact files, or omit -- to use the default selection")
+				case "add", "remove", "install", "uninstall":
+					return o, o.syntax("empty client selection after --")
+				}
+			}
 			if o.cmd == "launch" {
 				o.tail = args[i+1:]
 			} else {
@@ -330,7 +340,7 @@ func isTerminal(f *os.File) bool {
 func command(cwd string, o options) (M, error) {
 	switch o.cmd {
 	case "help":
-		return helpFor(o.pos)
+		return helpFor(o.pos, o.get("as"))
 	case "version":
 		if err := o.count(0, 0); err != nil {
 			return nil, err
@@ -570,6 +580,7 @@ Project      hooks HOST | add [HOST] | remove [HOST] | launch HOST -- ARGS
 
 Read one file per call. Claim exact files together before editing.
 Put -- after all options and before filenames starting with a dash.
+When selecting files after --, supply at least one name.
 Use diff --mine to review live edits. Use done without an ID for the active task.
 Checkpoint releases the included claims. Use status --mine to see what remains.
 Use --preview then --apply PLAN or --apply @FILE for reviewed operations.

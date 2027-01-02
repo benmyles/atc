@@ -26,6 +26,84 @@ func publication(t *testing.T, e Exported, branch string) PublishPlan {
 	return plan
 }
 
+func TestPublishProtectsLocalRefs(t *testing.T) {
+	for _, mapping := range []string{"+refs/heads/review:refs/heads/main", "+refs/*:refs/*", "symbolic"} {
+		t.Run(mapping, func(t *testing.T) {
+			p := fixture(t)
+			origin := p.remote("origin")
+			e := p.export()
+			plan := publication(t, e, "review")
+			tracking := "refs/remotes/origin/review"
+			if mapping == "symbolic" {
+				gitOK(t, p.Root, "symbolic-ref", tracking, "refs/heads/main")
+			} else {
+				gitOK(t, p.Root, "config", "remote.origin.fetch", mapping)
+			}
+			if _, err := PreviewPublish(e, "origin", "review"); err == nil || !strings.Contains(err.Error(), "tracking") {
+				t.Error("offered a push that can move the live branch", err)
+			}
+			if _, err := Publish(e, plan.Remote, plan.Branch, plan.ID); err == nil || errors.Is(err, ErrPublishUncertain) {
+				t.Error("expected refusal before transport", err)
+			}
+			if got := gitOK(t, origin, "for-each-ref"); got != "" {
+				t.Error("unexpected push", got)
+			}
+			p.preserved()
+			if mapping == "symbolic" {
+				gitOK(t, p.Root, "symbolic-ref", "--delete", tracking)
+			}
+			gitOK(t, p.Root, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+			gitOK(t, p.Root, "config", "--add", "remote.origin.fetch", "refs/heads/unrelated:refs/heads/main")
+			fresh := publication(t, e, "review")
+			_, err := Publish(e, fresh.Remote, fresh.Branch, fresh.ID)
+			must(t, err)
+			if got := gitOK(t, p.Root, "rev-parse", tracking); got != e.Commit {
+				t.Fatal("wrong tracking ref", got)
+			}
+			p.preserved()
+		})
+	}
+}
+
+func TestPublishRejectsRemoteBranchAliases(t *testing.T) {
+	for _, unborn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unborn=%t", unborn), func(t *testing.T) {
+			p := lfsProject(t)
+			origin := p.remote("origin")
+			e := p.export()
+			if !unborn {
+				gitOK(t, origin, "fetch", "--quiet", p.Root, "main:refs/heads/other")
+			}
+			before := gitOK(t, origin, "for-each-ref")
+			plan := publication(t, e, "review")
+			alias := func() {
+				gitOK(t, origin, "symbolic-ref", "refs/heads/review", "refs/heads/other")
+			}
+			_, err := PublishChecked(e, plan.Remote, plan.Branch, plan.ID, func() error {
+				alias()
+				return nil
+			})
+			if err == nil || errors.Is(err, ErrPublishUncertain) {
+				t.Error("expected refusal before transport", err)
+			}
+			if _, err := PreviewPublish(e, "origin", "review"); err == nil {
+				t.Error("offered to publish through an alias")
+			}
+			if _, err := InspectPublication(e, plan); err == nil {
+				t.Error("interpreted an alias as a confirmed target")
+			}
+			if _, err := os.Stat(mediaPath(origin, "base media\n")); !os.IsNotExist(err) {
+				t.Error("sent media before rejecting a remote alias")
+			}
+			gitOK(t, origin, "symbolic-ref", "--delete", "refs/heads/review")
+			if got := gitOK(t, origin, "for-each-ref"); got != before {
+				t.Error("updated another branch", got)
+			}
+			p.preserved()
+		})
+	}
+}
+
 func TestPublishExactCandidateOnly(t *testing.T) {
 	p := fixture(t)
 	remote := p.remote("origin")

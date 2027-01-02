@@ -4,6 +4,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/benmyles/atc/internal/gitstore"
 )
 
 // Verify the durable proposal before consulting mutable preconditions.
@@ -73,7 +75,7 @@ func (it *intent) validJournal(s *State, action, worker, phase string) bool {
 		}
 	}
 	cp := it.Checkpoint
-	if cp == nil || it.NewTip == "" || cp.Commit != it.NewTip || cp.Task != p.Task ||
+	if cp == nil || cp.At <= 0 || it.NewTip == "" || cp.Commit != it.NewTip || cp.Task != p.Task ||
 		cp.Number != t.Number+1 || cp.Action != action || cp.Operation != it.ID ||
 		cp.Worker != p.Worker || cp.Session != p.Session || cp.Message != it.Message ||
 		cp.Base != p.Base || cp.ParentTask != p.Parent || cp.Parent != p.ParentTip ||
@@ -139,16 +141,6 @@ func (p *proposal) validSelection(reserved []string, format string) bool {
 func (a *App) verifyJournalObjects(s *State, it *intent) error {
 	p := &it.Plan
 	cp := it.Checkpoint
-	if cp != nil {
-		tree, err := a.repo.Tree(cp.Commit)
-		if err != nil || tree != cp.Tree {
-			return conflict("checkpoint journal disagrees with the retained tree")
-		}
-		chain, err := a.repo.FirstParentChain(cp.Previous, cp.Commit)
-		if err != nil || len(chain) != 1 {
-			return conflict("checkpoint journal disagrees with the retained parent")
-		}
-	}
 	switch p.Action {
 	case "reconcile":
 		return nil // validated separately against the live checkout
@@ -210,14 +202,21 @@ func (a *App) verifyJournalObjects(s *State, it *intent) error {
 	if cp != nil {
 		prepared = []Checkpoint{*cp}
 	}
+	var commits []gitstore.JournalCommit
 	for _, c := range prepared {
 		members[c.Task] = c.Commit
+		want := gitstore.JournalCommit{Commit: c.Commit, Parent: c.Previous, Tree: c.Tree, Message: c.gitMessage()}
 		if c.Action == "depends" || c.Action == "restack" {
+			want.OldParent, want.Source = s.Tasks[c.Task].ParentTip, c.Source
 			paths, err := a.repo.DiffPaths(c.Previous, c.Commit)
 			if err != nil || !slices.Equal(paths, c.Paths) {
 				return conflict("replay journal disagrees with the contribution of task %d", c.Task)
 			}
 		}
+		commits = append(commits, want)
+	}
+	if err := a.repo.VerifyJournalCommits(commits); err != nil {
+		return conflict("cannot verify the checkpoint journal. %v", err)
 	}
 	if err := a.repo.VerifyComposition(p.Base, members, it.Integration); err != nil {
 		return conflict("cannot verify the integration journal. %v", err)

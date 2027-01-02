@@ -5,6 +5,41 @@ import (
 	"testing"
 )
 
+func TestNativeWriteRetainsOriginThroughLFSCleaning(t *testing.T) {
+	d := newLab(t, policy)
+	const source, data = "art/sample", "ordinary draft bytes\n"
+	pointer := examplePointer(data)
+	d.put(source, pointer)
+	d.git("add", "art")
+	d.git("commit", "-qm", "ordinary pointer example")
+	d.init()
+	d.start("Author", 1)
+	d.start("Other", 2)
+	d.put(".git/info/exclude", "art/.gitattributes\n")
+	d.put("art/.gitattributes", "sample filter=lfs -text\n")
+	d.native("editor", "PreToolUse", "Bash", "bind", M{"command": "atc --as Author status"}, false)
+	file := M{"file_path": source}
+	d.native("editor", "PreToolUse", "Edit", "change", file, false)
+	d.put(source, data)
+	d.native("editor", "PostToolUse", "Edit", "change", file, false)
+
+	// The live filter projects the observed edit to the same blob as the
+	// ordinary baseline. Restoring the source must not erase its origin.
+	d.ok("--as", "Other", "claim", "other")
+	d.put("other", d.get(source))
+	d.put(source, pointer)
+	for _, args := range [][]string{{"--preview"}, {"-m", "unreviewed move"}} {
+		got := d.expect(coordination, append([]string{"--as", "Other", "checkpoint", "other"}, args...)...)
+		if !strings.Contains(encode(got), "task 1") || !strings.Contains(encode(got), source) {
+			t.Fatal("lost native tool observation of the original draft", got)
+		}
+	}
+	d.assertGen(0)
+	d.put("other", "independent change\n")
+	d.ok("--as", "Other", "checkpoint", "other", "-m", "independent edit")
+	d.assertGen(1)
+}
+
 func TestLFSLateHookIgnoresReplacementBytes(t *testing.T) {
 	d := newLFSLab(t)
 	d.init()
@@ -37,6 +72,10 @@ func TestLFSLateHookIgnoresReplacementBytes(t *testing.T) {
 	d.native("editor", "PreToolUse", "Edit", "repair", file, false)
 	if got := after("repair"); got != notice() {
 		t.Fatal("valid replacement edit failed", got)
+	}
+	var observed string
+	if err := d.receiptDB().QueryRow("SELECT json_extract(stamp,'$.lfs') FROM observations WHERE path=?", path).Scan(&observed); err != nil || observed != "expanded" {
+		t.Errorf("post-write lost live LFS representation: %q, %v", observed, err)
 	}
 	d.put(path, malformed)
 	if got := after("repair"); got != notice() {

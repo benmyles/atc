@@ -228,6 +228,72 @@ func (p *proposal) bindMoveSources(s *State, unchanged map[string]gitstore.Captu
 // Original untracked human files need an explicit starting fingerprint:
 // their disappearance does not show up in ordinary Git status.
 func (a *App) unselectedMoves(s *State, p *proposal) error {
+	return a.observeMoves(s, p, nil)
+}
+
+// A selected copy can be credited only while its original remains in
+// place. Bracket the last content check with metadata observations of
+// the matching sources and their tracking rules. Avoid scanning unrelated
+// edits under the SQLite writer lock.
+type moveWitnesses struct {
+	paths    []string
+	versions map[string]string
+}
+
+func (w *moveWitnesses) capture(repo *gitstore.Repo, s *State, p *proposal, incoming, outgoing map[string]bool) error {
+	paths := map[string]bool{}
+	for path, origins := range s.DraftOrigins {
+		if p.Leases[path] != 0 {
+			continue
+		}
+		for _, origin := range origins {
+			if incoming[origin.OID] {
+				paths[path] = true
+				break
+			}
+		}
+	}
+	for path, d := range s.Drafts {
+		if p.Leases[path] == 0 && (incoming[d.Observed.OID] || incoming[d.ObservedAlternate]) {
+			paths[path] = true
+		}
+	}
+	for path, e := range s.Project.Original {
+		if e.Mode != "120000" && incoming[e.OID] {
+			paths[path] = true
+		}
+	}
+	// A reviewed copy can also explain an outgoing draft fingerprint.
+	for path, c := range s.Claims {
+		if p.Leases[path] == 0 && c.Session == p.Session && c.ReviewedDraft != nil &&
+			(outgoing[c.ReviewedDraft.OID] || outgoing[c.ReviewedAlternate]) {
+			paths[path] = true
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	w.paths = slices.Sorted(maps.Keys(paths))
+	v, err := repo.DraftVersions(w.paths)
+	if err != nil {
+		return conflict("cannot inspect possible move sources. %v", err)
+	}
+	w.versions = v
+	return nil
+}
+
+func (w *moveWitnesses) recheck(repo *gitstore.Repo) error {
+	if len(w.paths) == 0 {
+		return nil
+	}
+	current, err := repo.DraftVersions(w.paths)
+	if err != nil || !maps.Equal(current, w.versions) {
+		return conflict("possible move source or Git attributes changed during checkpoint. Inspect both ends of the move and review a fresh diff")
+	}
+	return nil
+}
+
+func (a *App) observeMoves(s *State, p *proposal, witnesses *moveWitnesses) error {
 	// Check the final lease set, including implicit selections and recovery.
 	// An unchanged destination can otherwise be dropped while its source
 	// is checkpointed, leaving only half of a reviewed move claimed.
@@ -287,6 +353,11 @@ func (a *App) unselectedMoves(s *State, p *proposal) error {
 	}
 	if len(incoming) == 0 && len(outgoing) == 0 {
 		return nil
+	}
+	if witnesses != nil {
+		if err := witnesses.capture(a.repo, s, p, incoming, outgoing); err != nil {
+			return err
+		}
 	}
 	// A reclaimed addition can disappear and be absent from both Git and
 	// liveChanges. Check its original location only for matching blobs.
@@ -365,6 +436,18 @@ func (s *State) reviewedCopy(p *proposal, d LiveChange) bool {
 		return false
 	}
 	match := func(oid string) bool { return oid != "" && (oid == d.Current.OID || oid == d.alternate) }
+	// A replacement at the source makes its prior draft an outgoing
+	// fingerprint. The worker may have reviewed two copies of that draft
+	// together and selected exactly one, leaving the other untouched.
+	selectedCopy := false
+	for path, f := range p.Proposed {
+		peer := s.Claims[path]
+		if peer != nil && peer.Generation == c.Generation && peer.ReviewedDraft != nil &&
+			*peer.ReviewedDraft == f.Entry && (match(f.OID) || match(f.Alternate)) {
+			selectedCopy = true
+			break
+		}
+	}
 	witnessed := false
 	for path, f := range p.Proposed {
 		if match(f.OID) || match(f.Alternate) {
@@ -378,8 +461,15 @@ func (s *State) reviewedCopy(p *proposal, d LiveChange) bool {
 				continue
 			}
 			target := s.Claims[path]
+			if !origin.ownedBy(target) || target.Generation != c.Generation {
+				return false
+			}
+			if selectedCopy {
+				witnessed = true
+				continue
+			}
 			m := s.activeMove(target)
-			if m == nil || m.To != path || !origin.ownedBy(target) || target.Generation != c.Generation || p.Leases[m.From] != c.Generation {
+			if m == nil || m.To != path || p.Leases[m.From] != c.Generation {
 				return false
 			}
 			together := target.ReviewedDraft != nil && target.ReviewedDraft.OID == origin.OID

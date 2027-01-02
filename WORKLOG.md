@@ -2317,3 +2317,38 @@ by the previous hook. The real commands left all files unchanged in a
 disposable repository. Added regressions for those forms, mixed commands
 and the corresponding writes in both shell parsers. Canceled the in-flight
 final for the superseded integration before requesting a new full check.
+
+## Operational checks and Git LFS · 2027-01-02 UTC
+
+Used eight parallel ATC assignments and the lead's review tasks in one
+checkout. Two interrupted assignments needed review and reassignment.
+The lead read the drafts, reclaimed them and completed the move and
+delivery work. All development binaries ran against separate state.
+
+The [live exercises](docs/operations-usability.md) used 1,763,269 tokens
+over eight individual turns. Both builds completed three of four
+assignments. The second lead stopped at the first preview of a restore
+across separate mounts. A worker still tried to start a blocked task.
+Reproduced the missing labeled inbox guidance, corrected it and tested
+the decision path offline. The team study ledger remains unchanged.
+
+On the frozen development build, seven SHA-256 models passed 1,393
+steps. Five 100-second fuzz runs completed 20,972,758 executions.
+Compared history lookups with 25,000 jobs in 50 alternating pairs per
+command. See the [timing table](docs/performance.md#history-lookup-in-027).
+The [LFS delivery cases](docs/acceptance.md) used a loopback service.
+Separate restore checks on one mount passed for both Git formats after
+removing the ordinary LFS cache.
+
+The checkpoint fault tests initially accepted a copy after its retained
+source disappeared during admission. The correction rechecks matching
+source and attribute identities while allowing an unrelated edit.
+An empty shell array following `--` also broadened three operations.
+They now return a usage error without changing claims or history.
+
+A further pass checked 77 examples with the installed Git and Git LFS
+in a disposable repository, comparing file contents before and after.
+The hook recognized 73 inspections and help requests after the fix,
+including 64 previously denied forms. Four help forms for two missing
+optional helpers remained unrecognized. The command tests also cover
+write forms and mixed commands for both shell parsers.

@@ -26,9 +26,13 @@ func helpRequest(args []string) (options, bool) {
 			o.flags["json"] = []string{""}
 		default:
 			if strings.HasPrefix(t, "-") {
-				name, _, has := strings.Cut(strings.TrimPrefix(t, "--"), "=")
+				name, value, has := strings.Cut(strings.TrimPrefix(t, "--"), "=")
 				if !has && (t == "-m" || valueFlags[name]) && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 					i++
+					value = args[i]
+				}
+				if name == "as" {
+					o.flags["as"] = append(o.flags["as"], value)
 				}
 				continue
 			}
@@ -40,6 +44,11 @@ func helpRequest(args []string) (options, bool) {
 				o.pos = append(o.pos, t)
 			}
 		}
+	}
+	// Help is available even when a command is malformed. Only use an
+	// unambiguous, valid explicit label in examples. Never copy a session ID.
+	if labels := o.flags["as"]; len(labels) != 1 || !safeLabel(labels[0]) {
+		delete(o.flags, "as")
 	}
 	return o, request
 }
@@ -189,8 +198,9 @@ var commandHelp = map[string]helpEntry{
 			"Use --to with the exact, case-sensitive worker label. The default lead label is lowercase.\n" +
 			"Example   atc --as W1 task note 2 \"Interfaces ready\" --to lead"},
 	"task ask":    {"task ask ID TEXT", "Blocks work on this task until task answer ID TEXT. Use task note ID TEXT for a nonblocking question or update."},
-	"task answer": {"task answer ID TEXT", "Resolve the task's open question. Use task note ID TEXT for a routine reply."},
-	"start":       {"start TASK [--new] [--client NAME]", "Example   atc --as W1 start 2\nSee your session, claims, drafts and next steps. Keep using --as W1. For an explicit binding, pass --session ID.\nRead drafts marked for review before claim --review. Release active claims before changing tasks or using --new."},
+	"task answer": {"task answer ID TEXT", "If authorized, resolve the open question before starting. Use atc --as W1 task answer 2 TEXT. An inbox acknowledgement leaves the question open. Use task note ID TEXT for a routine reply."},
+	"start": {"start TASK [--new] [--client NAME]", "If a question is open, read atc --as W1 inbox before starting. Only answer it when authorized.\n" +
+		"Example   atc --as W1 start 2\nSee your session, claims, drafts and next steps. Keep using --as W1. For an explicit binding, pass --session ID.\nRead drafts marked for review before claim --review. Release active claims before changing tasks or using --new."},
 	"read": {"read FILE",
 		"Read and record one file per call. For a handoff, inspect each draft, then reclaim the group together.\n" +
 			"  atc --as W1 read src/main.go\n" +
@@ -205,10 +215,13 @@ var commandHelp = map[string]helpEntry{
 			"Claim a named resource to coordinate a shared generator."},
 	"release": {"release [FILE...] [--resource NAME] [--generation N]",
 		"End the selected claims. Without a selection, release all your matching claims. Changed files remain drafts.\n" +
-			"A checkpoint already releases the files it captures. Use status --mine before releasing anything else."},
-	"renew":   {"renew [FILE...] [--resource NAME] [--generation N]", "Extend active leases. Without a selection, renew all your matching claims. Use status --mine to inspect remaining time.\nExample   atc --as W1 renew --resource schema"},
-	"stop":    {"stop", "Release your active claims and stop the current session. Changes remain available for review. Wait for quick commands holding named resources to finish first."},
-	"handoff": {"handoff TASK --to WORKER [--note TEXT]", "Release your claims first. The recipient should start TASK, read one draft per call and claim --review FILE... together. See atc help read."},
+			"A checkpoint already releases the files it captures. Use status --mine before releasing anything else.\n" +
+			"To leave one file as a draft and free a reservation together, use atc --as W1 release src/main.go --resource build."},
+	"renew": {"renew [FILE...] [--resource NAME] [--generation N]", "Extend active leases. Without a selection, renew all your matching claims. Use status --mine to inspect remaining time.\nExample   atc --as W1 renew --resource schema"},
+	"stop":  {"stop", "Release your active claims and stop the current session. Changes remain available for review. Wait for quick commands holding named resources to finish first."},
+	"handoff": {"handoff TASK --to WORKER [--note TEXT]", "Finish only the work you want to save. Checkpoint those exact files and release your other claims, including resources.\n" +
+		"Example   atc --as W1 handoff 2 --to Finisher --note \"Review the remaining draft\"\n" +
+		"The recipient should start TASK, read one draft per call and claim --review FILE... together. See atc help read."},
 	"done": {"done",
 		"Example   atc --as W1 done\n" +
 			"Confirm the active task with atc --as W1 status --mine. The done command takes no task ID.\n" +
@@ -233,9 +246,12 @@ var commandHelp = map[string]helpEntry{
 			"  atc --as W1 checkpoint src/main.go -m \"Fix startup\" --apply @FILE\n" +
 			"Replace FILE with the saved preview path or replace @FILE with the full 64-character top-level plan ID.\n" +
 			"A stale plan needs a fresh diff and preview. Captured claims end automatically. Check status --mine for remaining claims."},
-	"depends":   {"depends UPPER LOWER [--via LOWER.N] (--preview | --apply PLAN) [--request-id ID]", "Restack UPPER on LOWER. Use --via only for a reviewed intermediate step through a newer checkpoint already carried by a sibling. The stack remains outdated until the current parent is incorporated. " + approvalHelp},
-	"restack":   {"restack PARENT... (--preview | --apply PLAN) [--request-id ID]", "Move outdated checkpointed descendants to their existing parents together. If branches block each other, name each disjoint parent in the same preview. Review every source, path and resulting tree. The combined tree must be unchanged. " + approvalHelp},
-	"restore":   {"restore TASK.N (--preview | --apply PLAN) [--request-id ID]", "Restore reviewed files as a new checkpoint. " + approvalHelp},
+	"depends": {"depends UPPER LOWER [--via LOWER.N] (--preview | --apply PLAN) [--request-id ID]", "Restack UPPER on LOWER. Use --via only for a reviewed intermediate step through a newer checkpoint already carried by a sibling. The stack remains outdated until the current parent is incorporated. " + approvalHelp},
+	"restack": {"restack PARENT... (--preview | --apply PLAN) [--request-id ID]", "Move outdated checkpointed descendants to their existing parents together. If branches block each other, name each disjoint parent in the same preview. Review every source, path and resulting tree. The combined tree must be unchanged. " + approvalHelp},
+	"restore": {"restore TASK.N (--preview | --apply PLAN) [--request-id ID]", "Append a new checkpoint restoring one earlier task revision. Do not edit the live files manually.\n" +
+		"Find the checkpoint label with atc history --task 2. Inspect atc show 2.1, then atc restore 2.1 --preview --json.\n" +
+		"Restore requires matching ancestry, clean selected paths and one Linux mount for state and destinations. Separate bind mounts can prevent it.\n" +
+		"To check an old revision without changing files use atc check PROFILE --checkpoint 2.1 --wait.\n" + approvalHelp},
 	"reconcile": {"reconcile (--preview | --apply PLAN) [--request-id ID]", "Inspect external drift and preserve protected changes. " + approvalHelp},
 	"recover":   {"recover [--preview | --apply PLAN]", "Inspect interrupted work before deciding whether to resume or retire it. " + approvalHelp},
 	"check": {"check PROFILE [--task ID | --stack ID | --each | --workspace | --checkpoint TASK.N | --export ID] [--wait] [--final]",
@@ -244,6 +260,8 @@ var commandHelp = map[string]helpEntry{
 			"Example   atc check all --task 2 --wait\n" +
 			"Use the task number from atc task list. Use --checkpoint 2.1 for a specific revision from atc history.\n" +
 			"Use --export ID with the top-level export value from a completed export.\n" +
+			"PROFILE is one configured check name. Use atc explain ID for the task and atc doctor for the configured profiles.\n" +
+			"Run a separate check for each required profile. The name all selects [checks.all] only.\n" +
 			"Use the returned request ID for wait, receipt, logs or cancel. Several requests can share a job.\n" +
 			"Use --each for separate task checks. Use --final only for workspace or export. It waits for completion.\n" +
 			"Resolve drafts and claims before atc check all --workspace --final."},
@@ -259,7 +277,8 @@ var commandHelp = map[string]helpEntry{
 	"explain": {"explain ID", "Inspect a task's dependencies, open questions, draft status and verification evidence."},
 	"review":  {"review [--task ID]", "Review recorded task contributions and applicability. Use diff --mine to see your live edits."},
 	"events":  {"events [--after SEQ] [--limit N] [--watch]", "Read the event stream after a sequence number. If more is true, continue with --after and the returned after cursor. --watch continues until interrupted."},
-	"inbox":   {"inbox [--after SEQ] [--limit N] | inbox --ack SEQ", "Read unread notices for your worker label. If more is true, pass after as --after SEQ. Acknowledge one notice explicitly after handling it."},
+	"inbox": {"inbox [--after SEQ] [--limit N] | inbox --ack SEQ", "Read unread notices for your worker label. If more is true, pass after as --after SEQ and repeat the same --limit.\n" +
+		"Use the event sequence with inbox --ack SEQ. This acknowledges only that notice."},
 	"export": {"export --task ID [--dest PATH] [--branch NAME] (--preview | --apply PLAN) [--request-id ID]",
 		"Create a separate local review checkout with authorization. For --dest choose a new absolute path outside all checkouts and Git stores.\n" +
 			"Review lfs_objects copied to the ordinary Git LFS cache. " + approvalHelp + "\n" +
@@ -276,7 +295,7 @@ var commandHelp = map[string]helpEntry{
 	"hook":      {"hook HOST", "Client hook entry point. Use atc hooks HOST for the supported protocol."},
 }
 
-func helpFor(topic []string) (M, error) {
+func helpFor(topic []string, worker string) (M, error) {
 	if len(topic) == 0 || topic[0] == "help" {
 		return M{"help": help, "_text": help}, nil
 	}
@@ -306,6 +325,16 @@ func helpFor(topic []string) (M, error) {
 	case "hook":
 		prefix = "atc"
 	}
-	text := fmt.Sprintf("%s %s\n\n%s\n", prefix, entry.usage, entry.description)
+	description := entry.description
+	if worker != "" {
+		description = strings.ReplaceAll(description, "--as W1", "--as "+worker)
+		if key == "task note" && strings.EqualFold(worker, "lead") {
+			description = strings.ReplaceAll(description, "--to lead", "--to W2")
+		}
+		if key == "handoff" && worker == "Finisher" {
+			description = strings.ReplaceAll(description, "--to Finisher", "--to W2")
+		}
+	}
+	text := fmt.Sprintf("%s %s\n\n%s\n", prefix, entry.usage, description)
 	return M{"topic": key, "usage": entry.usage, "help": text, "_text": text}, nil
 }

@@ -123,6 +123,9 @@ func exportProfiles(s *State, id int) []string {
 	return profiles
 }
 func latestExportCheck(q query, export, profile string) (Receipt, error) {
+	if err := checkActiveEvidence(q); err != nil {
+		return Receipt{}, err
+	}
 	return scanJobEvidence(q.QueryRow(jobEvidence+`WHERE j.status='finished' AND json_extract(j.input,'$.export')=?
 		AND json_extract(j.input,'$.recipe.profile')=? ORDER BY j.id DESC LIMIT 1`, export, profile))
 }

@@ -100,6 +100,7 @@ func (c *shellCalls) atc(args []string) {
 // name to avoid mistaking a message, filename or forwarded flag for a label.
 func prefixBinding(args []string) (string, bool) {
 	var label string
+	var task bool
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		flag, value, has := strings.Cut(arg, "=")
@@ -121,11 +122,29 @@ func prefixBinding(args []string) (string, bool) {
 				label = value
 			}
 		default:
+			if label == "" {
+				return "", false
+			}
+			if task {
+				return label, arg == "list" || arg == "--" && i+1 < len(args) && args[i+1] == "list"
+			}
+			// As in the CLI, a help flag takes precedence over any
+			// action, unless it is a literal argument after --.
+			for _, v := range args[i:] {
+				if v == "--" {
+					break
+				}
+				if v == "-h" || v == "--help" {
+					return label, true
+				}
+			}
 			switch arg {
-			case "status", "board", "next", "explain", "review", "doctor", "help", "version", "hooks", "diff", "history", "show", "jobs", "logs", "receipt", "events":
+			case "status", "board", "next", "explain", "review", "doctor", "help", "version", "--version", "hooks", "diff", "history", "show", "jobs", "logs", "receipt", "events":
 				return label, true
 			case "task":
-				return label, i+1 < len(args) && args[i+1] == "list"
+				// Global options may precede the task subcommand.
+				task = true
+				continue
 			case "inbox":
 				for _, v := range args[i+1:] {
 					if v == "" || v == "--ack" || strings.HasPrefix(v, "--ack=") {
@@ -258,7 +277,7 @@ func blockedGit(args []*syntax.Word) bool {
 			for i, w := range args {
 				// The output path may be dynamic. The literal flag
 				// already tells us that Git will write a file.
-				if prefix, complete := literalPrefix(w.Parts); complete || strings.HasPrefix(prefix, "--output=") {
+				if prefix, complete := literalPrefix(w.Parts); complete || strings.HasPrefix(prefix, "--output=") || quotedGitLocation(w, prefix) {
 					words[i] = prefix
 				}
 			}
@@ -290,6 +309,22 @@ func blockedGit(args []*syntax.Word) bool {
 		}
 	}
 	return false
+}
+
+// A quoted value in --git-dir="$repo" stays in one argument. Do not infer
+// a command from an expansion or allow an unquoted value to split into words.
+func quotedGitLocation(w *syntax.Word, prefix string) bool {
+	if !strings.HasPrefix(prefix, "--git-dir=") && !strings.HasPrefix(prefix, "--work-tree=") && !strings.HasPrefix(prefix, "--attr-source=") {
+		return false
+	}
+	for _, part := range w.Parts {
+		switch part.(type) {
+		case *syntax.Lit, *syntax.DblQuoted:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Return true for direct ATC calls and simple setup commands that may

@@ -24,7 +24,10 @@ and any staged, unstaged or untracked user work.
   are missing, explain the specific blocker. Never create a commit, change
   branches or clear edits to get through setup.
 - All clients must share the same `ATC_STATE_DIR` if overriding the
-  default. Keep it outside the checkout and Git metadata.
+  default. Keep it outside the checkout and Git metadata. For restore,
+  the state directory and files being restored must be on the same
+  Linux mount. Separate bind mounts can prevent restore even on one disk.
+  Preserve existing state if the layout needs an operator decision.
 - For an initialized checkout, run `atc status --json`. Respect claims,
   drafts, existing policy and pending work. Use ATC for version control.
   If state needs upgrade, recovery or reconciliation, preserve it and
@@ -35,6 +38,8 @@ the versioned tracking rules. Standard v1 pointers require matching local
 objects or expanded files. ATC imports media offline. Preserve edits
 and report missing objects for retrieval from the authorized remote
 or a backup. Include private LFS media in space and backup planning.
+Check custom `lfs.storage` for overlaps with ATC state, working files
+and Git metadata. Keep ordinary media separate from private history.
 If `policy_issue` identifies an LFS pointer for `atc.toml`, preserve it.
 Coordination can start with `atc init`. Have the operator expand and review
 the policy before granting trust. Use `git lfs ls-files` for inspection.
@@ -61,7 +66,9 @@ command = ["go", "test", "-count=1", "./..."]
   Use the exact lowercase keys shown. Keep profile names consistent.
   Use literal argument arrays. Set `cwd` relative to the project root.
   Run `atc quick` for `[quick]`. A command such as `atc check all`
-  selects a separate `[checks.all]` profile.
+  selects a separate `[checks.all]` profile. If the project has only named
+  profiles, tell the lead to specify each required `--check NAME` when
+  creating a task.
 - Verification starts from a private pinned checkout. It cannot rely on
   uncommitted scripts or the live dependency installation. For a project
   with an npm lockfile, for example, define `[prepare.deps]` with

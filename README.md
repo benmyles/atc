@@ -2,7 +2,7 @@
 
 A local coordinator for coding agents working in one checkout. Agents use `atc` to claim files, record checkpoints and run checks. ATC uses native Git for history and SQLite for coordination.
 
-**Linux release candidate 0.2.6** · The CLI implements a shared worker checkout,
+**Linux release candidate 0.2.7** · The CLI implements a shared worker checkout,
 private task histories, reviewed one-parent stacks and one supervised
 verification slot. Start with the [engineering report](docs/report.md)
 for results and limitations. The [six-hour bug hunt](docs/bug-hunt.md)
@@ -14,6 +14,12 @@ The [ten-run study](docs/study.csv) is closed. Both ripgrep ports passed
 139/139. On that pair ATC used 22.4% less team time and 6.3% more tokens.
 The full study is inconclusive. Releases from 0.2.1 onward followed the
 last team run and have separate validation.
+
+Version 0.2.7 checks whether a restore can run before offering a plan,
+checks local Git LFS upload destinations and preserves the distinction
+between verified checkpoints and newer drafts. The
+[second set of eight individual Codex sessions](docs/operations-usability.md)
+covers partial handoffs, failed checks, restore and a blocked assignment.
 
 Version 0.2.6 clarifies draft handoffs, note delivery, approval and final
 verification. [Eight individual Codex sessions](docs/agent-usability.md)

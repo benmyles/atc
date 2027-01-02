@@ -39,13 +39,13 @@ keeps the recorded digest and lease settings. The missing policy cannot
 run. A changed policy requires a new grant. The
 [configuration guide](profiles.md) explains what can run in each checkout.
 
-**Upgrading to 0.2.6.** Resolve interrupted work with the previous binary
+**Upgrading to 0.2.7.** Resolve interrupted work with the previous binary
 and stop clients first. Back up the private state, install the new binary
 and run `atc upgrade` per initialized checkout. A single SQLite transaction
 migrates schema 1 or 2 to 3. It keeps the existing content stamps for stale
 read detection. Re-read a draft after upgrading before using `claim --review`.
-Projects on 0.2.1 through 0.2.5 already use schema 3. Version 0.2.6
-adds an optional `asked_by` field to new task questions. Upgrade all
+Projects on 0.2.1 through 0.2.6 already use schema 3. Version 0.2.6
+added an optional `asked_by` field to new task questions. Upgrade all
 writers together to retain that information. The CLI JSON envelope
 remains at version 1. Use `--json` for scripts that parse `jobs` or
 `receipt`. The plain forms now print summaries. Check configuration
@@ -136,7 +136,10 @@ Run `atc doctor --json` before initialization. Under `git_lfs`,
 `integration_files` count nonempty LFS entries in the respective revisions
 when available. ATC can import a fully expanded checkout or a pointer-only
 checkout with the corresponding objects in the common LFS cache. A local
-`lfs.storage` setting can point to separate storage. Initialization never
+`lfs.storage` setting can point to separate storage. Keep that directory
+and its `objects/` subdirectory clear of live source paths, Git object
+and reference storage and ATC state. A trailing slash is fine. Remove
+trailing whitespace in the configured path. Initialization never
 fetches media. If a payload is missing, have the operator fetch the
 identified revision with Git LFS or restore the object from backup, then
 repeat the diagnostic. Preserve any edits in the checkout.
@@ -236,7 +239,11 @@ It never changes claims or authorizes an action.
 
 `task ask` pauses work for everyone on the task until `task answer`.
 Use it only when the decision must block starts, claims, checkpoints and
-completion. An unanswered question cannot be silently replaced.
+completion. When `next --mine` reports an open question, read
+`atc --as W1 inbox` and `atc --as W1 explain 1` **before** starting.
+An authorized decision maker can answer without starting. Acknowledging
+a notice leaves the decision open. Repeating the same outstanding
+question sends no new notices. A different question must wait.
 The answer goes to other current team members and to the original asker,
 even after a handoff, unless they sent the answer themselves. Older
 questions with no recorded author can only notify the current team.
@@ -256,7 +263,10 @@ atc explain 2
 Repeating `task assign` for the existing owner keeps that worker's
 session, handoff note, active claims and completion state. A change
 of owner requires releasing claims first. A handoff requires a different
-recipient. To stay on your task, resume it with the same label.
+recipient. Existing collaborators who remain assigned, including a
+collaborator promoted to owner, keep their sessions. Review draft paths
+again under the new assignment. To stay on your task, resume it with the
+same label.
 
 Use a distinct label for each concurrently active worker. A client can
 supply `--as W1` or `ATC_AGENT=W1`. The default label is `lead`. For
@@ -291,6 +301,13 @@ From inside `src/`, use `atc --as W1 read auth.ts` for `src/auth.ts`.
 In a subdirectory `start --json` includes `subdirectory`. Check the
 resolved paths in the claim reply before editing. If you claimed a
 different new path by mistake, release that claim before starting work.
+
+For scripts, check the size of a path list before expanding it. With
+no selection, `checkpoint`, `renew` and `release` can act on all eligible
+claims. An explicit `--` followed by an empty list and no other selection
+returns usage error 2. A partial checkpoint leaves other claims active.
+For a handoff, release the remaining files and reservations, including
+any named resource, and identify the unfinished paths in the note.
 
 ```sh
 atc --as W1 start 1
@@ -675,6 +692,10 @@ number can differ from the request ID. Follow the command printed by
 `atc jobs`. In `jobs --json`, use `wait_request` for an active job or
 `receipt_request` for a finished one when provided. Status evidence
 includes `request` alongside `job`. Use your own request for cancellation.
+For a task with several required profiles, use one `check PROFILE --task ID --wait`
+per name from `start`. Save each request ID. For example, after fixing a
+failed `format` check on a task requiring `format` and `layout`, run both
+on the new tip. A prior `layout` result covers only its original revision.
 
 Jobs represent shared executions. Two identical pending normal checks
 may share a job while keeping distinct requests and receipts. A pending
@@ -700,6 +721,9 @@ source and receive no verification credit. A normal check may finish
 successfully on an older commit while its receipt becomes historical.
 Use `receipt REQUEST` for a summary. Use `receipt REQUEST --json` for
 the immutable record plus the current `applicable` and `outdated` fields.
+A task check can still pass on its saved tip while a newer draft blocks
+review. Inspect `status --mine` and the task's `newer_draft` evidence
+flag before calling the work complete.
 When a receipt becomes historical in a different shell, compare the
 verification PATH and tool versions with the submitting environment.
 `logs` exposes the private command log. Treat it as sensitive. The first
@@ -821,7 +845,13 @@ rex split -s "$session_id" -b "$pane_id" --split=right --ratio 38 \
 - `restore 1.1 --preview` and `restore 1.1 --apply PLAN` append a new
   checkpoint with those task contents. The operation requires matching
   ancestry, untouched selected paths and the same Linux mount for the
-  checkout and private state. Atomicity is per file. Earlier inodes are
+  checkout, private state and every target. Separate bind mounts can
+  prevent file exchange even on one device. Preview checks the mounts
+  and live LFS rules. If it refuses, preserve the checkout and state.
+  The operator can expose them through one mount and preview again.
+  Check historical content with `atc check all --checkpoint 1.1 --wait`
+  while waiting. That result covers the old checkpoint only.
+  Atomicity is per file. Earlier inodes are
   retained under `restore/`. Restore notifies active readers whose observed
   file version changed, including the previous author. Read the new
   contents before claiming. If the generation write fails after a live

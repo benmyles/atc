@@ -701,3 +701,20 @@ Each history has two actual checks and synthetic finished jobs for the
 remaining rows. The largest observed change in median time was 0.66 ms.
 These timings include CLI startup and JSON output. They do not isolate
 the cost of any one change or predict latency with many active requests.
+
+### History lookup in 0.2.7
+
+We ran the same [fixture](../experiments/perf/history_views.py) with
+25,000 jobs, including two real checks, on the frozen builds used for the
+[operational exercises](operations-usability.md). Times are median / p95
+milliseconds across 50 alternating pairs per command.
+
+| Command | 0.2.6 | 0.2.7 development build |
+|---|---:|---:|
+| `jobs --limit 12` | 5.61 / 7.44 | 5.73 / 8.64 |
+| `status --mine` | 38.45 / 48.69 | 38.36 / 43.80 |
+| `next --mine` | 38.68 / 44.95 | 38.46 / 45.91 |
+
+Other checks ran on the same host. The largest median difference was
+0.22 ms. The slower tail on `jobs` bears watching. These samples cover
+finished history and CLI startup, with no claim about active queues.

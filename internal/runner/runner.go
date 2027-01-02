@@ -53,6 +53,7 @@ type job struct {
 	pool                *pool
 	slot                *slot
 	log                 *commandLog
+	output              *protectedOutput
 	repo, home, gitPath string
 	lfsPath             string
 	gitEnv, paths       []string
@@ -143,7 +144,9 @@ func (j *job) run() (err error) {
 		return err
 	}
 	j.result.Log = j.req.Log
+	j.output = j.req.Recipe.protectLog(j.log)
 	defer func() {
+		j.output.flush()
 		err = errors.Join(err, j.log.close())
 		j.result.Truncated = j.log.truncated
 		j.result.Redacted = j.log.redacted
@@ -157,6 +160,12 @@ func (j *job) run() (err error) {
 				j.slot.Phase = "idle"
 			}
 			err = errors.Join(err, j.pool.save())
+		}
+		// The command can complete but still lack certifiable evidence,
+		// for example if the log could not be persisted. Show that reason
+		// in the receipt unless an input check already failed.
+		if err != nil && !j.result.InputValidationFailed && (j.result.Outcome == "passed" || j.result.Outcome == "failed") {
+			j.result.Validation = err.Error()
 		}
 		if err != nil && j.result.Diagnostic != "" {
 			err = fmt.Errorf("%s; %w", j.result.Diagnostic, err)
@@ -269,6 +278,7 @@ func (j *job) resetHome() error {
 }
 
 func (j *job) execute(p Profile, prepare bool) error {
+	j.log.beginCommand()
 	if err := j.req.Recipe.Validate(); err != nil {
 		return err
 	}
@@ -283,8 +293,8 @@ func (j *job) execute(p Profile, prepare bool) error {
 	env["PWD"] = dir
 	path := p.Command[0]
 	if !filepath.IsAbs(path) && strings.Contains(path, "/") {
-		path = filepath.Join(dir, path)
-		if !within(path, j.repo) {
+		path = commandPath(dir, path)
+		if !within(filepath.Clean(path), j.repo) {
 			return errors.New("relative command outside verification checkout")
 		}
 		real, err := filepath.EvalSymlinks(path)
@@ -310,12 +320,10 @@ func (j *job) execute(p Profile, prepare bool) error {
 	if err := j.pool.save(); err != nil {
 		return err
 	}
-	output := protected(j.log, env)
 	result, err := invoke(j.ctx, invocation{
-		Path: path, Dir: dir, Args: p.Command[1:], Env: envBytes(envStrings(env)),
+		Path: []byte(path), Dir: []byte(dir), Args: p.Command[1:], Env: envBytes(envStrings(env)),
 		CPU: limits.CPU, MemoryMB: limits.MemoryMB, Writer: j.slot.Writer,
-	}, p.Timeout, output, output, j.pool.guard)
-	output.flush()
+	}, p.Timeout, j.output, j.output, j.pool.guard)
 	j.result.CPU += result.ElapsedCPU
 	j.result.PeakKB = max(j.result.PeakKB, result.PeakKB)
 	// A successful installer is not the check. If a later setup step
@@ -348,8 +356,10 @@ func (j *job) execute(p Profile, prepare bool) error {
 	if prepare && result.ExitCode != 0 {
 		return errors.New(exitDiagnostic("installer", result.ExitCode, result.Signal))
 	}
-	if j.log.err != nil {
-		return j.log.err
+	// Stop before another command. Closing the log reports the original
+	// write failure once, including after the check itself.
+	if prepare && j.log.err != nil {
+		return errors.New("installer output could not be recorded")
 	}
 	return nil
 }

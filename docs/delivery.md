@@ -109,10 +109,22 @@ see pointers at that stage. ATC expands retained payloads for checkout
 and commit hooks and checks that the approved media remain available.
 
 Publication checks remote branch prefix conflicts before uploading.
-It verifies the ordinary cache and uses Git LFS to upload the approved
+Keep branch and tracking refs direct. A fetch mapping for the published
+branch must send any local update to a direct ref under `refs/remotes/`.
+A symbolic tracking ref can redirect an otherwise ordinary push into
+a local branch. Review the remote's fetch mapping before retrying.
+ATC verifies the ordinary cache and uses Git LFS to upload the approved
 object IDs to the named remote before pushing the ref. Review the
 project's LFS endpoint, including any
 `.lfsconfig`, and any lock policy. The normal Git pre-push hook still runs.
+
+The LFS upload repository may differ from the Git push destination.
+For a local upload, the plan includes `local_lfs_endpoint_digest`.
+ATC checks the destination again before upload. Review a fresh preview
+after changing it. Use an absolute path or a direct `file://` URL.
+Use percent-encoded file URLs for local names containing `%`, `?` or
+`#`. Avoid local URL rewrites. Review network routing and server policy
+separately.
 
 Look for `pre_push_may_upload_history` on a publication plan. An executable
 pre-push hook and a base with parents can cause Git LFS to transfer objects

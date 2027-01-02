@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -40,6 +41,16 @@ func (j *job) installKey(s Step, previous []string) (string, bool, error) {
 	}
 	parts := []string{runtime, digest(s), digest(previous), fmt.Sprint(limits.CPU, limits.MemoryMB)}
 	cacheable := len(s.Inputs) > 0
+	if s.Cwd != "" && s.Cwd != "." {
+		// Retaining an output such as web/node_modules can keep web/
+		// present even after its last tracked file was deleted. Require
+		// a cold setup when only an earlier installer could supply cwd.
+		prefix := s.Cwd + "/"
+		i, _ := slices.BinarySearch(j.paths, prefix)
+		if i == len(j.paths) || !strings.HasPrefix(j.paths[i], prefix) {
+			cacheable = false
+		}
+	}
 	inputs := append([]string{}, s.Inputs...)
 	if cmd := s.Command[0]; strings.Contains(cmd, "/") && !filepath.IsAbs(cmd) {
 		execPath := filepath.Join(s.Cwd, cmd)
@@ -51,7 +62,8 @@ func (j *job) installKey(s Step, previous []string) (string, bool, error) {
 		// path absent from the manifest. Only direct tracked executables
 		// have a bounded key. Resolve and check any aliases after checkout,
 		// but never trust an old installation built through one.
-		if j.files[execPath].Mode != "100755" {
+		// A parent traversal can also hide an alias in the cleaned key.
+		if j.files[execPath].Mode != "100755" || strings.Contains(cmd, "/../") {
 			cacheable = false
 			parts = append(parts, j.req.Tree)
 		}
@@ -122,7 +134,10 @@ func (j *job) outputStamp(s Step) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
-func (j *job) reusable() ([]string, error) {
+// Keep candidates through checkout. A matching key alone is insufficient
+// to reuse an installation. Validate the on-disk outputs against the new
+// revision in confirmReuse before launching any commands.
+func (j *job) reuseCandidates() ([]string, error) {
 	keys := []string{}
 	kept := []string{}
 	ready := make(map[string]installation)
@@ -136,11 +151,9 @@ func (j *job) reusable() ([]string, error) {
 		j.keys[s.Name] = key
 		prior := j.slot.Installed[s.Name]
 		if reusable && cacheable && prior.Key == key {
-			if stamp, err := j.outputStamp(s); err == nil && stamp == prior.Outputs {
-				ready[s.Name] = prior
-				kept = append(kept, s.Outputs...)
-				continue
-			}
+			ready[s.Name] = prior
+			kept = append(kept, s.Outputs...)
+			continue
 		}
 		reusable = false
 	}
@@ -157,6 +170,35 @@ func (j *job) reusable() ([]string, error) {
 	j.slot.Installed = ready
 	// Invalidate *before* any installation or checkout can change outputs.
 	return kept, j.pool.save()
+}
+
+// Switching revisions can break a link inside an otherwise unchanged
+// installation. Drop that step, its dependents and the check caches before
+// reinstalling, while preserving earlier independently valid steps.
+func (j *job) confirmReuse() error {
+	var kept []string
+	steps := j.req.Recipe.Prepare
+	for i, s := range steps {
+		prior, ok := j.slot.Installed[s.Name]
+		if !ok {
+			break
+		}
+		if stamp, err := j.outputStamp(s); err == nil && stamp == prior.Outputs {
+			kept = append(kept, s.Outputs...)
+			continue
+		}
+		if err := j.ctx.Err(); err != nil {
+			return err
+		}
+		for _, drop := range steps[i:] {
+			delete(j.slot.Installed, drop.Name)
+		}
+		if err := j.pool.save(); err != nil {
+			return err
+		}
+		return j.clean(kept)
+	}
+	return nil
 }
 
 func (j *job) prepare() error {

@@ -173,6 +173,22 @@ func (a *App) checkReconcile(s *State, p *proposal) error {
 	}
 	return nil
 }
+
+// Reconciliation may retire a source only while the remaining drafts
+// still rule out a move. A late save does not change their SQLite rows.
+// Bracket the final content inspection with metadata checks, including
+// any rule that could change the meaning of a pointer-shaped file.
+func (a *App) reconcileDraftVersions(p *proposal) (map[string]string, error) {
+	if p.Action != "reconcile" || len(p.Reconcile.RetireOrigins) == 0 || len(p.Reconcile.DraftEntries) == 0 {
+		return nil, nil
+	}
+	v, err := a.repo.DraftVersions(slices.Sorted(maps.Keys(p.Reconcile.DraftEntries)))
+	if err != nil {
+		return nil, conflict("cannot inspect draft versions during reconciliation. %v", err)
+	}
+	return v, nil
+}
+
 func (a *App) buildReconcile(s *State, it *intent) error {
 	rec := it.Plan.Reconcile
 	it.Integration = s.Integration
@@ -324,6 +340,9 @@ func (a *App) recover(o options) (M, error) {
 		return nil, conflict("ambiguous operation phase %q; inspect the private journal", phase)
 	}
 	review := M{"operation": s.Pending, "phase": phase, "decision": decision, "reason": reason, "proposal": it.Plan, "commit": it.NewTip, "integration": it.Integration}
+	if it.Checkpoint != nil {
+		review["checkpoint"] = it.Checkpoint
+	}
 	if p.Action == "restack" {
 		review["checkpoints"] = it.Restacked
 	}

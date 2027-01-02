@@ -21,6 +21,7 @@ type PublishPlan struct {
 	Remote                  string               `json:"remote"`
 	EndpointDigest          string               `json:"endpoint_digest"`
 	RemoteWorktreeIdentity  string               `json:"remote_worktree_identity,omitempty"`
+	LocalLFSEndpointDigest  string               `json:"local_lfs_endpoint_digest,omitempty"`
 	Branch                  string               `json:"branch"`
 	Expected                string               `json:"expected"`
 	Commit                  string               `json:"commit"`
@@ -46,7 +47,57 @@ var remoteName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 var objectID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
 type endpoint struct {
-	digest, worktree string
+	digest, worktree, local string
+}
+
+// Git updates the local tracking ref after a successful push, following
+// symbolic refs. Even a lease on the server cannot protect a local branch
+// named by a mirror fetch mapping or a tracking alias.
+func (g git) checkTracking(remote, branch string) error {
+	cfg, err := g.read("config", "--null", "--get-all", "remote."+remote+".fetch")
+	var exit *exec.ExitError
+	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
+		return err
+	}
+	ref := "refs/heads/" + branch
+	for spec := range strings.SplitSeq(cfg, "\x00") {
+		src, dst, ok := strings.Cut(strings.TrimPrefix(spec, "+"), ":")
+		if !ok || dst == "" {
+			continue
+		}
+		if prefix, suffix, pattern := strings.Cut(src, "*"); pattern {
+			middle, ok := strings.CutPrefix(ref, prefix)
+			if !ok {
+				continue
+			}
+			middle, ok = strings.CutSuffix(middle, suffix)
+			if !ok {
+				continue
+			}
+			dst = strings.Replace(dst, "*", middle, 1)
+		} else if src != ref {
+			continue
+		}
+		if !strings.HasPrefix(dst, "refs/remotes/") || !g.directRef(dst) {
+			return fmt.Errorf("tracking ref could update a local branch. Review remote.%s.fetch and use a direct ref under refs/remotes/", remote)
+		}
+	}
+	return nil
+}
+
+// Exit status 1 covers direct and missing refs. A dangling symbolic ref is
+// still an alias, even when it is invisible to ls-remote.
+func (g git) directRef(ref string) bool {
+	_, err := g.read("symbolic-ref", "--quiet", "--no-recurse", ref)
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() == 1
+}
+
+func (target endpoint) checkBranch(branch string) error {
+	if target.local != "" && !git(target.local).directRef("refs/heads/"+branch) {
+		return errors.New("remote target is a symbolic ref or inaccessible. Choose a direct --branch")
+	}
+	return nil
 }
 
 func (g git) endpoint(remote string) (endpoint, error) {
@@ -84,6 +135,10 @@ func (g git) endpoint(remote string) (endpoint, error) {
 	if options != "" && !strings.HasSuffix(options, "\x00") {
 		return endpoint{}, errors.New("delivery does not authorize additional server push options")
 	}
+	return identifyEndpoint(push)
+}
+
+func identifyEndpoint(push string) (endpoint, error) {
 	// Local remotes can be swapped at an unchanged URL. Include the directory
 	// identity in approval, including for an empty remote with no refs.
 	path := push
@@ -97,11 +152,13 @@ func (g git) endpoint(remote string) (endpoint, error) {
 		}
 		path = u.Path
 	}
-	var key, worktree string
+	var key, worktree, local string
+	var err error
 	if filepath.IsAbs(path) {
 		// Lexical cleaning of a symlink followed by ".." can identify
 		// a different directory from the one opened by the transport.
 		path = strings.TrimRight(path, "/")
+		local = path
 		key, err = directoryKey(path)
 		if err != nil {
 			return endpoint{}, errors.New("local remote directory is unavailable or aliased")
@@ -122,14 +179,14 @@ func (g git) endpoint(remote string) (endpoint, error) {
 			worktree = r.Identity
 		}
 	}
-	return endpoint{fingerprint([]string{push, key}), worktree}, nil
+	return endpoint{fingerprint([]string{push, key}), worktree, local}, nil
 }
 
 var scpURL = regexp.MustCompile(`^([a-zA-Z0-9._-]+@)?[a-zA-Z0-9._-]+:[^:/].*$`)
 
 func (g git) remoteTip(remote, branch string, preview bool) (string, error) {
 	ref := "refs/heads/" + branch
-	args := []string{"ls-remote", "--refs", "--", remote, ref}
+	args := []string{"ls-remote", "--symref", "--refs", "--", remote, ref}
 	if preview {
 		// Detect known branch conflicts before any LFS upload. Recovery
 		// must still be able to observe the exact ref after such a race.
@@ -150,6 +207,9 @@ func (g git) remoteTip(remote, branch string, preview bool) (string, error) {
 	var tip string
 	for line := range strings.SplitSeq(out, "\n") {
 		oid, recorded, ok := strings.Cut(line, "\t")
+		if recorded == ref && strings.HasPrefix(oid, "ref: ") {
+			return "", errors.New("remote target is a symbolic ref. Choose a direct --branch")
+		}
 		if preview && conflictingRef(ref, recorded) {
 			return "", errors.New("remote target conflicts with an existing branch prefix. Choose a different --branch")
 		}
@@ -165,35 +225,36 @@ func (p PublishPlan) hasPrePush() bool {
 	return slices.Contains(p.Policy.Hooks, "pre-push")
 }
 
-func (p PublishPlan) publicationMedia(e Exported) ([]gitstore.LFSObject, error) {
+func (p *PublishPlan) inspectMedia(e Exported) error {
 	work, err := gitstore.Discover(e.Destination)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	work.Store = work.Root
-	objects, err := mediaFor(work, append([]string{e.Base}, e.Commits...))
-	if err != nil || len(objects) == 0 && !p.hasPrePush() {
-		return objects, err
+	p.LFS, err = mediaFor(work, append([]string{e.Base}, e.Commits...))
+	if err != nil || len(p.LFS) == 0 && !p.hasPrePush() {
+		return err
 	}
-	if len(objects) > 0 {
+	if len(p.LFS) > 0 {
 		if _, err := exec.LookPath("git-lfs"); err != nil {
-			return nil, errors.New("install Git LFS before publishing this export")
+			return errors.New("install Git LFS before publishing this export")
 		}
-		if err := verifyOrdinaryMedia(work, objects); err != nil {
-			return nil, err
+		if err := verifyOrdinaryMedia(work, p.LFS); err != nil {
+			return err
 		}
 	}
 	// The hook can upload older public history even with no explicit
 	// objects. Git LFS reads this endpoint setting even when ignored.
 	config, err := work.Entries(e.Commit, []string{".lfsconfig"})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	actual, err := work.CaptureAs(".lfsconfig", false)
 	if err != nil || actual.Entry != config[".lfsconfig"] {
-		return nil, errors.New("unexpected Git LFS configuration in export checkout")
+		return errors.New("unexpected Git LFS configuration in export checkout")
 	}
-	return objects, nil
+	p.LocalLFSEndpointDigest, err = git(e.Destination).localLFSEndpoint(p.Remote, actual.Data)
+	return err
 }
 
 func PreviewPublish(e Exported, remote, branch string) (PublishPlan, error) {
@@ -210,6 +271,12 @@ func PreviewPublish(e Exported, remote, branch string) (PublishPlan, error) {
 		return p, err
 	}
 	p.EndpointDigest, p.RemoteWorktreeIdentity = target.digest, target.worktree
+	if err := target.checkBranch(branch); err != nil {
+		return p, err
+	}
+	if err := g.checkTracking(remote, branch); err != nil {
+		return p, err
+	}
 	p.Policy, err = g.policy()
 	if err != nil {
 		return p, err
@@ -223,8 +290,7 @@ func PreviewPublish(e Exported, remote, branch string) (PublishPlan, error) {
 		}
 		p.PrePushMayUploadHistory = strings.Contains(base, " ")
 	}
-	p.LFS, err = p.publicationMedia(e)
-	if err != nil {
+	if err := p.inspectMedia(e); err != nil {
 		return p, err
 	}
 	p.Expected, err = g.remoteTip(remote, branch, true)
@@ -274,9 +340,13 @@ func ObservePublication(e Exported, p PublishPlan) (state, tip string, err error
 		return "", "", err
 	}
 	// Older journal entries predate the additional worktree identity.
-	if target, err := g.endpoint(p.Remote); err != nil || target.digest != p.EndpointDigest ||
+	target, err := g.endpoint(p.Remote)
+	if err != nil || target.digest != p.EndpointDigest ||
 		p.RemoteWorktreeIdentity != "" && target.worktree != p.RemoteWorktreeIdentity {
 		return "", "", errors.New("remote endpoint changed or became unavailable")
+	}
+	if err := target.checkBranch(p.Branch); err != nil {
+		return "", "", err
 	}
 	tip, err = g.remoteTip(p.Remote, p.Branch, false)
 	if err != nil {
@@ -333,17 +403,27 @@ func PublishChecked(e Exported, remote, branch, approval string, check func() er
 			return err
 		}
 		if len(p.LFS) > 0 || p.hasPrePush() {
-			objects, err := p.publicationMedia(e)
-			if err != nil {
+			current := p
+			if err := current.inspectMedia(e); err != nil {
 				return err
 			}
-			if !slices.Equal(objects, p.LFS) {
+			if current.LocalLFSEndpointDigest != p.LocalLFSEndpointDigest {
+				return errors.New("local Git LFS endpoint changed before publication. Review a fresh publication preview")
+			}
+			if !slices.Equal(current.LFS, p.LFS) {
 				return errors.New("approved Git LFS object list changed. Review the export and a fresh publication preview")
 			}
 		}
-		if target, err := g.endpoint(remote); err != nil || target.digest != p.EndpointDigest ||
+		target, err := g.endpoint(remote)
+		if err != nil || target.digest != p.EndpointDigest ||
 			target.worktree != p.RemoteWorktreeIdentity {
 			return errors.New("remote endpoint changed or became unavailable before publication")
+		}
+		if err := target.checkBranch(branch); err != nil {
+			return err
+		}
+		if err := g.checkTracking(remote, branch); err != nil {
+			return err
 		}
 		return g.unchanged(p.Policy)
 	}

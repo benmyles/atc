@@ -23,6 +23,7 @@ type Request struct {
 	// runner wakeup and cancellation. Only receipts expose them publicly.
 	input      *Input
 	submitted  int64
+	reviewNote string
 	ID         int64    `json:"id"`
 	Job        int64    `json:"job"`
 	Worker     string   `json:"worker"`
@@ -43,6 +44,27 @@ func (r *Request) setTarget(in Input) {
 	r.Commit, r.Selector, r.Task = in.Commit, in.Selector, in.Task
 	r.Checkpoint, r.Export = in.Historical, in.Export
 	r.Profile, r.Final = in.Recipe.Profile, in.Final
+}
+
+const newerDraftNote = "saved checkpoint only, a newer draft blocks review"
+
+func (a *App) assessRequest(s *State, r *Request) {
+	r.Outdated = a.applicable(s, *r.Receipt)
+	r.Applicable = r.Outdated == ""
+	// A pass still describes the saved task while a worker has newer
+	// edits. Keep this guidance separate from the immutable receipt.
+	if a.json || !r.Applicable || r.Selector != "task" || !r.Receipt.passed() {
+		return
+	}
+	for id := range r.Receipt.Input.Members {
+		if s.dirty(id) {
+			r.reviewNote = newerDraftNote
+			return
+		}
+		if s.editing(id) {
+			r.reviewNote = "saved checkpoint only, active claims block review"
+		}
+	}
 }
 
 func checkTarget(selector string, task int, checkpoint, export string, final bool) string {
@@ -178,8 +200,7 @@ func (a *App) checkCommand(o options) (M, error) {
 		if err != nil {
 			return nil, err
 		}
-		r.Outdated = a.applicable(s, *r.Receipt)
-		r.Applicable = r.Outdated == ""
+		a.assessRequest(s, &r)
 		m := M{"receipt": r.Receipt, "applicable": r.Applicable, "outdated": r.Outdated}
 		if !a.json {
 			var b strings.Builder
@@ -236,6 +257,9 @@ func (a *App) writeRequest(b *strings.Builder, r Request) {
 		fmt.Fprint(b, outcomeLabel(rec.Result.Outcome, rec.Result.Valid, r.Final && r.Outdated != ""))
 		if rec.Result.TimeoutPhase != "" {
 			fmt.Fprintf(b, " during %s", rec.Result.TimeoutPhase)
+		}
+		if r.reviewNote != "" {
+			fmt.Fprintf(b, "  (%s)  atc --as %s explain %d", r.reviewNote, a.worker, r.Task)
 		}
 		if !rec.Result.Valid && rec.Result.Validation != "" {
 			fmt.Fprintf(b, "  %s", display(rec.Result.Validation))
@@ -318,7 +342,7 @@ func (a *App) enqueue(o options) ([]Request, []string, error) {
 				err = tx.QueryRow(`SELECT id,status,input,attempts,coalesce(log,''),result IS NOT NULL,`+activeJob+`
 					FROM jobs WHERE key=? AND status IN ('queued','running') ORDER BY id LIMIT 1`, key).Scan(&id, &status, &raw, &attempt, &log, &dispatched, &live)
 				if err == nil {
-					old, e := activeInput(id, raw, key, live)
+					old, e := activeInput(id, raw, key, status, attempt, live)
 					if e != nil {
 						return e
 					}
@@ -422,8 +446,7 @@ func (a *App) waitRequests(requests []Request) error {
 		if r.Receipt == nil {
 			continue
 		}
-		r.Outdated = a.applicable(s, *r.Receipt)
-		r.Applicable = r.Outdated == ""
+		a.assessRequest(s, r)
 		// An explicit cancellation is terminal even if later edits
 		// also make the input obsolete. Keep drift in the receipt view.
 		if r.Receipt.Input.Final && !r.Applicable && r.Receipt.Result.Outcome != "canceled" {
@@ -622,7 +645,7 @@ func (a *App) resumeQueue() error {
 		var j execution
 		var status string
 		var dispatched, live bool
-		err := a.db.QueryRow(`SELECT id,input,coalesce(started,0),attempts,coalesce(log,''),result IS NOT NULL,status,key,`+hasRecipient+`
+		err := a.db.QueryRow(`SELECT id,input,coalesce(started,0),attempts,coalesce(log,''),result IS NOT NULL,status,key,`+activeJob+`
 			FROM jobs WHERE status IN ('running','canceling') ORDER BY id LIMIT 1`).Scan(&j.ID, &j.raw, &j.Start, &j.Attempt, &j.Log, &dispatched, &status, &j.key, &live)
 		if err == sql.ErrNoRows {
 			return nil
@@ -638,7 +661,7 @@ func (a *App) resumeQueue() error {
 			}
 			continue
 		}
-		if j.Input, err = activeInput(j.ID, j.raw, j.key, live); err != nil {
+		if j.Input, err = activeInput(j.ID, j.raw, j.key, status, j.Attempt, live); err != nil {
 			return err
 		}
 		if err = a.checkAttemptLog(j.ID, j.Attempt, j.Log, status, dispatched); err != nil {
@@ -665,12 +688,23 @@ func (a *App) resumeQueue() error {
 				return err
 			}
 		} else if err = a.tx(func(tx *sql.Tx) error {
-			res, err := tx.Exec("UPDATE jobs SET status='queued' WHERE id=? AND status='running'", j.ID)
+			res, err := tx.Exec(`UPDATE jobs SET status='queued' WHERE id=? AND status='running'
+				AND input=? AND key=? AND attempts=? AND started=? AND log=? AND result IS NULL AND `+activeJob,
+				j.ID, j.raw, j.key, j.Attempt, j.Start, j.Log)
 			if err != nil {
 				return err
 			}
-			if n, err := res.RowsAffected(); err != nil || n == 0 {
+			if n, err := res.RowsAffected(); err != nil {
 				return err
+			} else if n == 0 {
+				var withdrawing bool
+				if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=? AND status='canceling')", j.ID).Scan(&withdrawing); err != nil {
+					return err
+				}
+				if withdrawing {
+					return nil
+				}
+				return inconsistent(fmt.Sprintf("job %d changed before recovery", j.ID))
 			}
 			return a.record(tx, "runner-recovery", j.Input.Task, fmt.Sprintf("reopen original job %d, retained attempt %d", j.ID, j.Attempt))
 		}); err != nil {
@@ -709,7 +743,7 @@ func (a *App) dequeue() (execution, error) {
 				rows.Close()
 				return j, err
 			}
-			if c.Input, err = activeInput(c.ID, c.raw, c.key, live); err != nil {
+			if c.Input, err = activeInput(c.ID, c.raw, c.key, "queued", c.Attempt, live); err != nil {
 				rows.Close()
 				return j, err
 			}
@@ -745,10 +779,13 @@ func (a *App) dequeue() (execution, error) {
 		if err = a.checkAttemptLog(j.ID, j.Attempt, j.Log, "queued", false); err != nil {
 			return j, err
 		}
+		previousLog := j.Log
 		j.Attempt++
 		j.Start = now()
 		j.Log = a.jobLog(j.ID, j.Attempt)
-		res, err := a.db.Exec("UPDATE jobs SET status='running',started=?,attempts=?,log=? WHERE id=? AND status='queued'", j.Start, j.Attempt, j.Log, j.ID)
+		res, err := a.db.Exec(`UPDATE jobs SET status='running',started=?,attempts=?,log=? WHERE id=? AND status='queued'
+			AND input=? AND key=? AND attempts=? AND coalesce(log,'')=? AND `+activeJob,
+			j.Start, j.Attempt, j.Log, j.ID, j.raw, j.key, j.Attempt-1, previousLog)
 		if err != nil {
 			return j, err
 		}

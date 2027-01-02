@@ -88,6 +88,8 @@ func TestRecoveryRejectsInconsistentHistoryJournal(t *testing.T) {
 		"missing-lease":      `intent=json_remove(intent,'$.plan.leases.auth')`,
 		"wrong-path":         `intent=json_set(intent,'$.checkpoint.paths[0]','other')`,
 		"wrong-task":         `intent=json_set(intent,'$.checkpoint.task',5)`,
+		"wrong-message":      `intent=json_set(intent,'$.message','changed','$.checkpoint.message','changed')`,
+		"missing-time":       `intent=json_remove(intent,'$.checkpoint.at')`,
 		"wrong-parent":       `intent=json_set(intent,'$.checkpoint.parent_tip','different')`,
 		"unexpected-phase":   `phase='writing'`,
 		"wrong-generation":   `intent=json_set(intent,'$.new_integration',json_extract(intent,'$.plan.base'))`,
@@ -100,6 +102,34 @@ func TestRecoveryRejectsInconsistentHistoryJournal(t *testing.T) {
 		t.Fatal("changed live work")
 	}
 	d.ok("doctor")
+}
+
+func TestRecoveryBindsPreparedCheckpointToApproval(t *testing.T) {
+	d := newLab(t, policy)
+	d.init()
+	d.start("A", 1)
+	d.ok("--as", "A", "claim", "auth")
+	d.put("auth", "review me\n")
+	args := []string{"--as", "A", "checkpoint", "-m", "save\n\ncontext", "--request-id", "prepared"}
+	d.crash("history-pinned", args...)
+	before := d.invoke(nil, "recover", "--preview")
+	if before.code != 0 || before.err != nil {
+		t.Fatal(before.code, before.err)
+	}
+	review := obj(before.data["review"])
+	if review["checkpoint"] == nil || obj(review["checkpoint"])["message"] != "save\n\ncontext" {
+		t.Fatal("recovery omitted the checkpoint under review")
+	}
+	db := d.receiptDB()
+	if _, err := db.Exec(`UPDATE operations SET intent=json_set(intent,'$.checkpoint.at',json_extract(intent,'$.checkpoint.at')+1) WHERE id='prepared'`); err != nil {
+		t.Fatal(err)
+	}
+	d.expect(coordination, "recover", "--apply", savePreview(t, before.output))
+	d.assertGen(0)
+	if got := d.apply("recover"); encode(got) != encode(d.ok(args...)) {
+		t.Fatal("lost recovery response", got)
+	}
+	d.assertGen(1)
 }
 
 func TestRecoveryRejectsInconsistentRestackJournal(t *testing.T) {

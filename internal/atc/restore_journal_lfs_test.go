@@ -86,6 +86,54 @@ func TestRestoreRechecksTrackingOfAbsentAsset(t *testing.T) {
 	}
 }
 
+func TestRestorePreflightsMixedAttributeChanges(t *testing.T) {
+	for _, direction := range []string{"enable", "disable"} {
+		t.Run(direction, func(t *testing.T) {
+			const rule, override, path = "art/.gitattributes", "art/nested/.gitattributes", "art/nested/photo.bin"
+			const lfs, ordinary = "*.bin filter=lfs -text\n", "*.bin -filter\n"
+			target, current := lfs, ordinary
+			if direction == "disable" {
+				target, current = "", lfs
+			}
+			d := newLab(t, policy)
+			d.put(".git/info/exclude", override+"\n")
+			d.init()
+			d.start("A", 1)
+			if target == "" {
+				d.commit("A", path, "first\n")
+			} else {
+				d.ok("--as", "A", "claim", rule, path)
+				d.put(rule, target)
+				d.put(path, "first\n")
+				d.ok("--as", "A", "checkpoint", "-m", "first")
+			}
+			d.ok("--as", "A", "claim", rule, path)
+			d.put(rule, current)
+			d.put(path, "second\n")
+			d.ok("--as", "A", "checkpoint", "-m", "second")
+			// This ignored rule agrees with the live tree but will override
+			// the selected parent rule after the exchange.
+			d.put(override, current)
+			historyHint(t, d.expect(coordination, "restore", "1.1", "--preview"), "Git LFS", path, ".gitattributes")
+
+			d.put(override, "other.bin -filter\n")
+			plan := d.ok("restore", "1.1", "--preview")
+			d.crash("restore-before-write", "restore", "1.1", "--apply", plan["plan"].(string))
+			d.put(override, current)
+			if m := d.apply("recover"); m["aborted"] == nil || d.get(path) != "second\n" || d.get(rule) != current {
+				t.Fatal("recovery wrote before validating the effective rules", m)
+			}
+			d.assertGen(2)
+			d.put(override, "other.bin -filter\n")
+			d.apply("restore", "1.1")
+			d.assertGen(3)
+			if d.get(path) != "first\n" || d.get(override) != "other.bin -filter\n" {
+				t.Fatal("restore lost the payload or rewrote an unrelated rule")
+			}
+		})
+	}
+}
+
 func TestRecoverChecksRestoreProjectionBeforeWriting(t *testing.T) {
 	d := newLFSLab(t)
 	d.init()

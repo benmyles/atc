@@ -260,10 +260,6 @@ type readerStamp struct {
 	Notified *readVersion `json:"notified,omitempty"`
 }
 
-func observe(tx *sql.Tx, se *Session, path string, entry gitstore.Entry, binding string) error {
-	return observeVersion(tx, se, path, readVersion{Entry: entry}, binding)
-}
-
 func observeVersion(tx *sql.Tx, se *Session, path string, entry readVersion, binding string) error {
 	_, err := tx.Exec(`INSERT INTO observations(session,path,stamp,review) VALUES(?,?,?,?)
 		ON CONFLICT(session,path) DO UPDATE SET stamp=excluded.stamp, review=excluded.review
@@ -690,6 +686,16 @@ func (a *App) claim(paths []string, review bool, gen int64, token, call string) 
 					} else {
 						s.rememberDraft(previous, draft.Observed, false)
 					}
+					// Tracking may have changed since the prior holder
+					// read the same bytes. Rebind only the two versions
+					// witnessed at release under that exact lease.
+					if draft.ObservedAlternate != "" {
+						for _, oid := range moveOIDs(captured[p]) {
+							if oid == draft.Observed.OID || oid == draft.ObservedAlternate {
+								s.transferOrigin(c, draftOrigin{oid, draft.Task, draft.Session, draft.Generation})
+							}
+						}
+					}
 					// A changed draft already required a fresh read and
 					// explicit review of this task's exact current bytes.
 					// They can be an earlier version at the very same path.
@@ -1004,7 +1010,7 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 				return conflict("stale worker session")
 			}
 		}
-		moves, sourcesAtBaseline := s.releasedMoves(scope, observed)
+		moves, matchedSources := s.releasedMoves(scope, observed)
 		at := now()
 		if reason != "released" {
 			ending := map[string]bool{}
@@ -1013,7 +1019,7 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 					ending[c.Path] = true
 				}
 			}
-			s.groupInterruptedMoves(scope, observed, moves, sourcesAtBaseline, ending)
+			s.groupInterruptedMoves(scope, observed, moves, matchedSources, ending)
 			// A still-active file was inspected only for a possible move.
 			// Include its version in the transaction only if it joined one.
 			for path := range versions {
@@ -1035,7 +1041,7 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 				s.observeReleasedCopies(cs, scope, observed, moves)
 			}
 			for _, c := range cs {
-				if len(sourcesAtBaseline[c.Path]) != 0 && moves[c.Path] == nil {
+				if len(matchedSources[c.Path]) != 0 && moves[c.Path] == nil {
 					return conflict("ambiguous draft move from %q. Claims retained. Review the matching edits and release one pair with atc --as %s release -- SOURCE DESTINATION", c.Path, a.worker)
 				}
 			}
@@ -1062,6 +1068,7 @@ func (a *App) finish(before *State, cs []*Claim, reason string, session *Session
 					Baseline: c.Baseline, Observed: observed[p].Entry, ObservedLFS: lfsRepresentation(observed[p]), ObservedAlternate: observed[p].Alternate,
 					Review: reason != "released" || unclear[p] || moves[p] != nil || c.MoveGroup != 0, Reason: reason, Move: moves[p], moveReview: c.moveReview}
 				s.Drafts[p] = d
+				s.finishInterruptedPair(c)
 				drafts = append(drafts, d)
 				if d.Review {
 					if err := a.event(tx, "review", c.Task, "Inspect draft "+p+" after "+reason, c.Worker); err != nil {

@@ -34,6 +34,16 @@ type Checkpoint struct {
 	Members    map[int]string `json:"members"`
 }
 
+// Keep the private commit format identical during publication and recovery.
+// A branch replay has always omitted the session trailer.
+func (cp Checkpoint) gitMessage() string {
+	message := fmt.Sprintf("%s\n\nATC-Task: %d.%d\nATC-Worker: %s", cp.Message, cp.Task, cp.Number, cp.Worker)
+	if cp.Action != "restack" {
+		message += "\nATC-Session: " + cp.Session
+	}
+	return message + "\nATC-Operation: " + cp.Operation
+}
+
 type proposal struct {
 	Action           string                       `json:"action"`
 	Identity         string                       `json:"identity"`
@@ -585,7 +595,7 @@ func (a *App) build(s *State, it *intent) error {
 	cp := &Checkpoint{Task: p.Task, Number: t.Number + 1, Base: p.Base, Parent: p.ParentTip, ParentTask: p.Parent,
 		Worker: p.Worker, Session: p.Session, Operation: it.ID, Message: it.Message, Action: p.Action, Source: p.Source,
 		Paths: p.Paths, At: now(), Previous: p.Current}
-	message := fmt.Sprintf("%s\n\nATC-Task: %d.%d\nATC-Worker: %s\nATC-Session: %s\nATC-Operation: %s", it.Message, cp.Task, cp.Number, cp.Worker, cp.Session, it.ID)
+	message := cp.gitMessage()
 	var err error
 	started := time.Now()
 	if p.Action == "depends" {
@@ -806,10 +816,15 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 		fault("restore-after-write")
 	}
 	fault("history-before-transaction")
+	draftVersions, err := a.reconcileDraftVersions(p)
+	if err != nil {
+		return reject(err)
+	}
 	if err = a.verifyPublication(s, it); err != nil {
 		return reject(err)
 	}
 	var moveVersion string
+	var witnesses moveWitnesses
 	var attributeVersions map[string]string
 	var restore *restoreio.Inspection
 	var releasedClaims []*Claim
@@ -829,10 +844,11 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 			if err != nil {
 				return reject(err)
 			}
-			moveVersion = p.moveVersion(s)
-			if err = a.unselectedMoves(s, p); err != nil {
+			if err = a.observeMoves(s, p, &witnesses); err != nil {
 				return reject(err)
 			}
+			// Recovery can reconstruct alternate object IDs during inspection.
+			moveVersion = p.moveVersion(s)
 		}
 		if err = a.repo.CheckIndex(p.Base, reviewed); err != nil {
 			return reject(conflict("%v", err))
@@ -945,6 +961,12 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 		fault("history-in-transaction")
 		return endOperation(tx, s, it.ID, "done", m)
 	}, func() error {
+		if draftVersions != nil {
+			current, e := a.reconcileDraftVersions(p)
+			if e != nil || !maps.Equal(draftVersions, current) {
+				return conflict("draft files or Git attributes changed during reconciliation. Review atc reconcile --preview again before retiring draft origins")
+			}
+		}
 		if attributeVersions != nil {
 			current, e := a.repo.AttributeVersions(p.reviewedPaths())
 			if e != nil || !maps.Equal(attributeVersions, current) {
@@ -957,6 +979,9 @@ func (a *App) commitIntent(it *intent, recovery bool) (M, error) {
 			}
 		}
 		if p.Action == "checkpoint" {
+			if err := witnesses.recheck(a.repo); err != nil {
+				return err
+			}
 			for _, path := range p.reviewedPaths() {
 				if e := a.repo.CheckFileVersion(path, p.reviewedEntry(path).Identity); e != nil {
 					return conflict("checkpoint refused. %v. Review the current diff before retrying", e)
@@ -1077,5 +1102,11 @@ func (a *App) planRestore(s *State, o options, p *proposal) error {
 	if err = a.repo.CheckRestoreTracking(p.Proposed, false); err != nil {
 		return conflict("restore preconditions changed: %v", err)
 	}
-	return p.validate(s)
+	if err = p.validate(s); err != nil {
+		return err
+	}
+	if err = restoreio.Preflight(a.repo, p.restoreChanges()); err != nil {
+		return conflict("restore preflight failed. %v", err)
+	}
+	return nil
 }

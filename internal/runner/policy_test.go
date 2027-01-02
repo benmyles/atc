@@ -99,6 +99,79 @@ prepare=["web"]
 	}
 }
 
+func TestRecheckInstalledLinksAfterCheckout(t *testing.T) {
+	f := newFixture(t, "sha1", `[prepare.link]
+command=["sh","-ec","mkdir deps; if test -f optional; then ln -s ../optional deps/link; else cp src/main.txt deps/link; fi"]
+inputs=["src/main.txt"]
+outputs=["deps"]
+[prepare.dependent]
+command=["sh","-ec","test ! -e cache; cp deps/link installed"]
+inputs=["src/main.txt"]
+outputs=["installed"]
+[checks.all]
+command=["sh","-ec","cmp deps/link installed; cat installed; mkdir -p cache"]
+prepare=["link","dependent"]
+caches=["cache"]
+`)
+	f.write("optional", "optional\n")
+	first := f.pin()
+	must(t, os.Remove(filepath.Join(f.root, "optional")))
+	second := f.pin()
+	if r := f.pass(first, "all"); read(t, r.Log) != "optional\n" {
+		t.Fatal("initial link missing")
+	}
+	if r := f.pass(first, "all"); len(r.Reused) != 2 {
+		t.Fatal("did not reuse valid installation")
+	}
+	// Both keys still match at dequeue. Switching revisions removes
+	// a link target, so this installation no longer passes validation.
+	if r := f.pass(second, "all"); len(r.Prepared) != 2 || read(t, r.Log) != "original\n" {
+		t.Fatalf("ran with a broken workspace link: %+v", r)
+	}
+	if r := f.pass(second, "all"); len(r.Reused) != 2 {
+		t.Fatal("did not reuse repaired installation")
+	}
+}
+
+func TestLogProtectionAcrossCommands(t *testing.T) {
+	f := newFixture(t, "sha1", `[prepare.first]
+command=["sh","-ec",'printf %s "$SERVICE_TOKEN" >installed; printf fixture-']
+env=["SERVICE_TOKEN"]
+outputs=["installed"]
+[checks.all]
+command=["sh","-ec",'test -z "$SERVICE_TOKEN"; printf "value "; cat installed']
+prepare=["first"]
+`)
+	t.Setenv("SERVICE_TOKEN", "fixture-value")
+	if r := f.pass(f.pin(), "all"); !r.Redacted || read(t, r.Log) != "[redacted] [redacted]" {
+		t.Fatal("a later command logged an installer-only setting")
+	}
+}
+
+func TestWarmInstallerRequiresWorkingDirectory(t *testing.T) {
+	f := newFixture(t, "sha1", `[prepare.web]
+cwd="web"
+command=["cp","../src/main.txt","installed"]
+inputs=["src/main.txt"]
+outputs=["web/installed"]
+[checks.all]
+command=["cat","web/installed"]
+prepare=["web"]
+`)
+	f.write("web/index", "site")
+	first := f.pin()
+	must(t, os.Remove(filepath.Join(f.root, "web/index")))
+	second := f.pin()
+	f.pass(first, "all")
+	if r := f.pass(first, "all"); len(r.Reused) != 1 {
+		t.Fatal("lost valid reuse with cwd")
+	}
+	if r := f.run(second, "all"); r.Valid || r.Outcome != "setup" || !strings.Contains(r.Diagnostic, "web") || read(t, r.Log) != "" {
+		t.Fatalf("warm run ignored missing installer cwd: %+v", r)
+	}
+	f.pass(first, "all")
+}
+
 func TestSensitiveSettings(t *testing.T) {
 	dir := t.TempDir()
 	secret := "fixture-placeholder"
@@ -206,6 +279,51 @@ env=["FORMAT_OPTION"]
 	if err := q.Recipe.Validate(); err == nil {
 		t.Fatal("different forwarded settings shared a receipt identity")
 	}
+}
+
+func TestInstallerAndCheckPinEffectiveToolchainSettings(t *testing.T) {
+	f := newFixture(t, "sha1", `[prepare.tool]
+command=["sh","-ec",'test -n "$RUSTUP_HOME"; touch installed']
+inputs=["src/main.txt"]
+outputs=["installed"]
+[checks.all]
+env=["RUSTUP_HOME"]
+command=["sh","-ec",'test -z "$RUSTUP_HOME"']
+prepare=["tool"]
+`)
+	home := t.TempDir()
+	settings := filepath.Join(home, ".rustup", "settings.toml")
+	write(t, settings, "default_toolchain = 'A'\n")
+	t.Setenv("HOME", home)
+	t.Setenv("RUSTUP_HOME", "")
+	must(t, os.Unsetenv("RUSTUP_HOME"))
+	pin := f.pin()
+	q := f.request(pin, "all")
+	f.pass(pin, "all")
+	write(t, settings, "default_toolchain = 'updated'\n")
+	if err := q.Recipe.Validate(); err == nil {
+		t.Error("check-only override hid installer toolchain change")
+	}
+	if r := Run(context.Background(), q); r.Valid || r.Outcome != "setup" {
+		t.Errorf("ran a recipe with a different installer toolchain: %+v", r)
+	}
+	f.pass(pin, "all")
+}
+
+func TestResolvedPATHDoesNotCreateExtraEntries(t *testing.T) {
+	f := newFixture(t, "sha1", `[checks.all]
+command=["sh","-ec","test -z \"$(command -v fixture-only)\""]
+`)
+	pin := f.pin()
+	f.write("fixture-only", "#!/bin/sh\nexit 1\n")
+	must(t, os.Chmod(filepath.Join(f.root, "fixture-only"), 0755))
+	dir := t.TempDir()
+	target := filepath.Join(dir, "bin:") + f.root
+	must(t, os.MkdirAll(target, 0700))
+	alias := filepath.Join(dir, "alias")
+	must(t, os.Symlink(target, alias))
+	t.Setenv("PATH", alias+":"+os.Getenv("PATH"))
+	f.pass(pin, "all")
 }
 
 func TestGitOutputBound(t *testing.T) {

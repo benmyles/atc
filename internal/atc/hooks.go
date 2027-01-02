@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/benmyles/atc/internal/clients"
+	"github.com/benmyles/atc/internal/gitstore"
 )
 
 // Real worker session IDs are hex. These local binding states cannot
@@ -208,7 +209,14 @@ func (a *App) handleHook(ev clients.Event) ([]string, error) {
 			if gen != c.Generation {
 				continue
 			}
-			f, err := a.repo.Capture(p)
+			// Compare to the claimed entry as a tracked read would. A
+			// live LFS rule can clean new bytes back to an ordinary
+			// pointer-shaped baseline and hide the origin of a draft.
+			view, err := a.repo.ComparisonView(s.Integration, []string{p}, map[string]gitstore.Entry{p: c.Baseline})
+			if err != nil {
+				return nil, err
+			}
+			f, err := view.Capture(p, false)
 			if err != nil {
 				return nil, err
 			}
@@ -240,7 +248,7 @@ func (a *App) handleHook(ev clients.Event) ([]string, error) {
 				s.extendClaim(c, at, at+int64(s.Project.Lease)*1000)
 				s.rememberDraft(c, f.Entry, false)
 				s.Epoch++
-				if e = observe(tx, se, p, f.Entry, ""); e != nil {
+				if e = observeVersion(tx, se, p, versionOf(f), ""); e != nil {
 					return e
 				}
 				fault("hook-write-in-transaction")

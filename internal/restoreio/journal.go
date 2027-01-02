@@ -102,29 +102,41 @@ type journal struct {
 var operationID = regexp.MustCompile("^[a-zA-Z0-9]{1,128}$")
 var errNoJournal = errors.New("restore journal absent")
 
-func openJournal(r *gitstore.Repo, op string, create bool) (*journal, error) {
-	if r == nil || r.Identity == "" || !operationID.MatchString(op) {
-		return nil, errors.New("invalid restore identity")
+func openState(r *gitstore.Repo) (int, error) {
+	if r == nil || r.Identity == "" {
+		return -1, errors.New("invalid restore identity")
 	}
 	state := filepath.Dir(r.Store)
 	if r.Store != filepath.Join(state, "objects.git") {
-		return nil, errors.New("expected private ATC object store")
+		return -1, errors.New("expected private ATC object store")
 	}
 	for _, path := range []string{r.Root, r.GitDir, r.CommonDir} {
 		rel, err := filepath.Rel(path, state)
 		reverse, revErr := filepath.Rel(state, path)
 		if err != nil || revErr != nil || filepath.IsLocal(rel) || filepath.IsLocal(reverse) {
-			return nil, errors.New("restore journal must be outside the live checkout and Git metadata")
+			return -1, errors.New("restore journal must be outside the live checkout and Git metadata")
 		}
 	}
 	fd, err := openDir(state)
 	if err != nil {
+		return -1, err
+	}
+	if err = checkPrivate(fd); err != nil {
+		unix.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+func openJournal(r *gitstore.Repo, op string, create bool) (*journal, error) {
+	if !operationID.MatchString(op) {
+		return nil, errors.New("invalid restore identity")
+	}
+	fd, err := openState(r)
+	if err != nil {
 		return nil, err
 	}
 	defer unix.Close(fd)
-	if err = checkPrivate(fd); err != nil {
-		return nil, err
-	}
 	parent, err := privateChild(fd, "restore", create)
 	if !create && errors.Is(err, unix.ENOENT) {
 		return nil, errNoJournal
@@ -149,7 +161,7 @@ func openJournal(r *gitstore.Repo, op string, create bool) (*journal, error) {
 		unix.Close(txn)
 		return nil, err
 	}
-	private := gitstore.Repo{Root: filepath.Join(state, "restore", op), Format: r.Format}
+	private := gitstore.Repo{Root: filepath.Join(filepath.Dir(r.Store), "restore", op), Format: r.Format}
 	return &journal{fd: txn, id: id, repo: r, private: private}, nil
 }
 

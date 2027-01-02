@@ -21,7 +21,7 @@ func gitRead(args []string) bool {
 		switch arg {
 		case "--version", "-v", "--help", "-h", "--exec-path", "--html-path", "--man-path", "--info-path":
 			return true
-		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env":
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source":
 			if len(args) == 0 {
 				return false
 			}
@@ -31,6 +31,9 @@ func gitRead(args []string) bool {
 			continue
 		}
 		key, _, hasValue := strings.Cut(arg, "=")
+		if key == "--list-cmds" && hasValue {
+			return len(args) == 0
+		}
 		if hasValue && slices.Contains([]string{"--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source", "--exec-path"}, key) || len(arg) > 2 && (strings.HasPrefix(arg, "-C") || strings.HasPrefix(arg, "-c")) {
 			continue
 		}
@@ -41,10 +44,10 @@ func gitRead(args []string) bool {
 		// list. Unknown aliases and external commands retain their policy.
 		if helpOnly(args) {
 			switch arg {
-			case "add", "am", "apply", "bisect", "branch", "bundle", "checkout", "cherry-pick",
-				"clean", "clone", "commit", "config", "fetch", "gc", "init", "merge", "mv", "notes",
-				"pull", "push", "rebase", "remote", "reset", "restore", "revert", "rm",
-				"sparse-checkout", "stash", "submodule", "switch", "tag", "worktree":
+			case "add", "am", "apply", "archive", "bisect", "branch", "bundle", "checkout", "cherry-pick",
+				"clean", "clone", "commit", "config", "fetch", "format-patch", "gc", "hook", "init", "maintenance", "merge", "merge-file", "mv", "notes",
+				"pack-refs", "pull", "push", "rebase", "remote", "request-pull", "reset", "restore", "revert", "rm",
+				"sparse-checkout", "stash", "submodule", "switch", "tag", "update-ref", "worktree":
 				return true
 			}
 		}
@@ -52,7 +55,7 @@ func gitRead(args []string) bool {
 		case "status", "diff", "diff-files", "diff-index", "diff-tree", "range-diff", "log", "shortlog", "show", "show-branch", "show-ref",
 			"rev-parse", "rev-list", "describe", "name-rev", "merge-base", "for-each-ref",
 			"ls-files", "ls-tree", "ls-remote", "cat-file", "grep", "blame", "annotate", "whatchanged", "cherry", "count-objects", "verify-commit", "verify-tag", "verify-pack",
-			"check-attr", "check-ignore", "check-mailmap", "check-ref-format", "get-tar-commit-id", "patch-id", "var", "version", "help":
+			"check-attr", "check-ignore", "check-mailmap", "check-ref-format", "get-tar-commit-id", "patch-id", "show-index", "stripspace", "var", "version", "help":
 			return true
 		case "hash-object":
 			for i := 0; i < len(args); i++ {
@@ -84,6 +87,8 @@ func gitRead(args []string) bool {
 				args = args[1:]
 			}
 			return len(args) == 0 || args[0] == "get-url" || args[0] == "show"
+		case "archive":
+			return len(args) == 1 && (args[0] == "--list" || args[0] == "-l")
 		case "bundle":
 			return len(args) > 0 && (args[0] == "list-heads" || args[0] == "verify")
 		case "worktree", "sparse-checkout":
@@ -94,6 +99,9 @@ func gitRead(args []string) bool {
 			return len(args) == 0 || !slices.Contains([]string{"delete", "drop", "expire", "write"}, args[0]) && args[0] != ""
 		case "symbolic-ref":
 			for len(args) > 0 && slices.Contains([]string{"-q", "--quiet", "--short", "--no-recurse", "--recurse"}, args[0]) {
+				args = args[1:]
+			}
+			if len(args) > 0 && args[0] == "--" {
 				args = args[1:]
 			}
 			return len(args) == 1 && args[0] != "" && !strings.HasPrefix(args[0], "-")
@@ -134,10 +142,14 @@ func lfsRead(args []string) bool {
 	}
 	help := helpOnly(args[1:])
 	switch args[0] {
+	case "-v", "-h":
+		return len(args) == 1
 	case "version", "env", "help", "--version", "--help", "ls-files", "status", "locks", "pointer":
 		return true
 	case "track", "untrack", "checkout", "fetch", "fsck", "install", "lock", "unlock",
-		"migrate", "prune", "pull", "push", "uninstall", "update":
+		"migrate", "prune", "pull", "push", "uninstall", "update",
+		"clean", "smudge", "filter-process", "standalone-file", "dedup", "ext",
+		"post-checkout", "post-commit", "post-merge", "pre-push":
 		// Even listing patterns and --dry-run can install Git hooks.
 		return help
 	case "logs":
@@ -149,32 +161,43 @@ func lfsRead(args []string) bool {
 // A bare branch/tag name creates a ref. Explicit list mode accepts patterns,
 // and short options can be combined (e.g. branch -avv).
 func listRefs(args []string, tag bool) bool {
-	listing := false
+	acceptNames := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		// Only tag accepts -n or -nNUM to show annotation lines.
-		// Keep checking for a bare name or a mutating option.
-		if tag && strings.HasPrefix(a, "-n") && strings.Trim(a[2:], "0123456789") == "" {
-			continue
-		}
 		key, _, value := strings.Cut(a, "=")
 		switch key {
 		case "--list", "--show-current":
-			listing = true
+			acceptNames = true
+		case "--verify":
+			if !tag || value {
+				return false
+			}
+			acceptNames = true
 		case "--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format":
 			if !value && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				i++
 			}
 		case "--column", "--color", "--abbrev", "--all", "--remotes", "--verbose", "--no-color", "--no-column", "--no-abbrev", "--ignore-case", "--omit-empty":
 		case "--":
-			return listing || i == len(args)-1
+			return acceptNames || i == len(args)-1
 		default:
 			if strings.HasPrefix(a, "-") {
-				if len(a) < 2 || strings.Trim(a[1:], "arvl") != "" {
+				flags, allowed := a[1:], "arvliq"
+				if tag {
+					// In -lnNUM the optional line count consumes the
+					// rest of the word. -v verifies existing tag names.
+					allowed = "liv"
+					var lines string
+					flags, lines, _ = strings.Cut(flags, "n")
+					if strings.Trim(lines, "0123456789") != "" {
+						return false
+					}
+				}
+				if len(a) < 2 || strings.Trim(flags, allowed) != "" {
 					return false
 				}
-				listing = listing || strings.Contains(a, "l")
-			} else if !listing {
+				acceptNames = acceptNames || strings.Contains(flags, "l") || tag && strings.Contains(flags, "v")
+			} else if !acceptNames {
 				return false
 			}
 		}
@@ -187,15 +210,18 @@ func configRead(args []string) bool {
 		a := args[0]
 		args = args[1:]
 		switch a {
-		case "--list", "-l", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "list", "get":
+		case "--list", "-l", "-lz", "-zl", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool", "list", "get":
 			return true
-		case "--local", "--global", "--system", "--worktree", "--includes", "--no-includes", "--show-origin", "--show-scope", "--name-only", "--null", "-z", "--bool", "--int", "--bool-or-int", "--path", "--fixed-value":
+		case "--local", "--global", "--system", "--worktree", "--includes", "--no-includes", "--show-origin", "--show-scope", "--name-only", "--show-names", "--null", "-z", "--bool", "--int", "--bool-or-int", "--path", "--fixed-value":
 			continue
 		case "--file", "-f", "--blob", "--type", "--default":
 			if len(args) == 0 {
 				return false
 			}
 			args = args[1:]
+			continue
+		}
+		if strings.HasPrefix(a, "-f") { // Attached filename, e.g. -f.git/config.
 			continue
 		}
 		if key, _, has := strings.Cut(a, "="); has && slices.Contains([]string{"--file", "--blob", "--type", "--default"}, key) {

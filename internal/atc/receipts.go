@@ -12,9 +12,35 @@ import (
 // There must still be an unanswered, uncanceled request before dispatch.
 const hasRecipient = `EXISTS(SELECT 1 FROM requests r WHERE r.job=jobs.id AND r.canceled IS NULL AND r.receipt IS NULL)`
 
-// Reopened jobs have no dispatch marker. A queued job with evidence
-// that its command might have run cannot be resumed or joined.
-const activeJob = "(" + hasRecipient + " AND (jobs.status!='queued' OR jobs.result IS NULL))"
+// Only a running job can carry the dispatch marker. Never join or
+// reopen a restored row containing an unknown or terminal result.
+const activeJob = "(" + hasRecipient + " AND jobs.finished IS NULL AND (jobs.result IS NULL OR (jobs.status='running' AND jobs.result='" + dispatchMarker + "')))"
+
+// The evidence indexes contain only finished jobs. If a partial restore
+// changes a failed job's status back to queued or running, looking at the
+// index alone can resurrect an older pass. Check the active rows before
+// relying on that index for review or publication.
+func checkActiveEvidence(q query) error {
+	var id int64
+	err := q.QueryRow("SELECT id FROM jobs WHERE status IN ('queued','running') AND NOT " + activeJob + " LIMIT 1").Scan(&id)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return inconsistent(fmt.Sprintf("job %d has conflicting request or execution records", id))
+}
+
+func (in Input) validAttempt(status string, n int) bool {
+	limit := maxJobAttempts
+	if in.Final {
+		limit = 1
+	}
+	// Queued jobs may have an interrupted attempt, but reserving
+	// another attempt must stay inside the same recovery limit.
+	return status == "queued" && n >= 0 && n < limit || status == "running" && n > 0 && n <= limit
+}
 
 func (in Input) matchesKey(key string, raw []byte) bool {
 	// Before task sharing across unrelated generations the key was the
@@ -22,10 +48,10 @@ func (in Input) matchesKey(key string, raw []byte) bool {
 	return key == in.executionKey() || key == fmt.Sprintf("%x", sha256.Sum256(raw))
 }
 
-func activeInput(id int64, raw, key string, recipient bool) (Input, error) {
+func activeInput(id int64, raw, key, status string, attempt int, active bool) (Input, error) {
 	var in Input
-	if !recipient || json.Unmarshal([]byte(raw), &in) != nil {
-		return Input{}, inconsistent(fmt.Sprintf("job %d lacks its original input or active request", id))
+	if !active || json.Unmarshal([]byte(raw), &in) != nil || !in.validAttempt(status, attempt) {
+		return Input{}, inconsistent(fmt.Sprintf("job %d lacks a valid attempt, input or active request", id))
 	}
 	if !in.matchesKey(key, []byte(raw)) {
 		return Input{}, inconsistent(fmt.Sprintf("job %d differs from its submitted input", id))
@@ -34,19 +60,20 @@ func activeInput(id int64, raw, key string, recipient bool) (Input, error) {
 }
 
 func (a *App) verifyActiveJobs() error {
-	rows, err := a.db.Query("SELECT id,input,key,result IS NOT NULL," + activeJob + " FROM jobs WHERE status IN ('queued','running')")
+	rows, err := a.db.Query("SELECT id,input,key,status,attempts,result IS NOT NULL," + activeJob + " FROM jobs WHERE status IN ('queued','running')")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id int64
-		var raw, key string
+		var raw, key, status string
+		var attempt int
 		var live, dispatched bool
-		if err = rows.Scan(&id, &raw, &key, &dispatched, &live); err != nil {
+		if err = rows.Scan(&id, &raw, &key, &status, &attempt, &dispatched, &live); err != nil {
 			return err
 		}
-		if _, err = activeInput(id, raw, key, live); err != nil {
+		if _, err = activeInput(id, raw, key, status, attempt, live); err != nil {
 			return err
 		}
 		if dispatched {
@@ -112,8 +139,8 @@ func scanRequest(row interface{ Scan(...any) error }) (Request, error) {
 	}
 	r.setTarget(in)
 	if raw == nil {
-		if canceledAt.Valid || r.Status != "running" && r.Status != "queued" ||
-			r.Status == "queued" && result != nil || !in.matchesKey(key, input) {
+		if canceledAt.Valid || finished != 0 || !in.validAttempt(r.Status, attempts) ||
+			result != nil && (r.Status != "running" || string(result) != dispatchMarker) || !in.matchesKey(key, input) {
 			return malformed()
 		}
 		r.input, r.submitted = &in, submitted

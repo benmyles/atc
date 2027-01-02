@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,23 +76,106 @@ func TestLFSImportRejectsPrivateStorageAlias(t *testing.T) {
 	must(t, r.Verify(rev))
 }
 
+func TestLFSImportDistinguishesMissingAndDamagedCache(t *testing.T) {
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			f := newFixture(t, format)
+			o := payload("original")
+			f.write(".gitattributes", "*.bin filter=lfs -text\n")
+			f.write("asset.bin", string(o.pointer()))
+			f.git("add", ".")
+			f.git("commit", "-qm", "pointer")
+			f.discover()
+			r := f.repo
+			storage, err := r.LFSStorage()
+			must(t, err)
+			file := o.path(storage)
+			check := func(want string, missing bool) {
+				t.Helper()
+				objects, err := r.InspectCheckout(f.base)
+				if objects["asset.bin"] != o || !errors.Is(err, ErrUnsupportedCheckout) ||
+					!strings.Contains(err.Error(), o.OID) || !strings.Contains(err.Error(), "asset.bin") ||
+					!strings.Contains(err.Error(), want) || strings.Contains(strings.ToLower(err.Error()), "fetch") != missing {
+					t.Errorf("expected %q for missing=%v, got %v", want, missing, err)
+				}
+			}
+			check("missing", true)
+			f.git("config", "lfs.storage", r.media())
+			if objects, err := r.InspectCheckout(f.base); objects["asset.bin"] != o || !errors.Is(err, ErrUnsupportedCheckout) {
+				t.Fatalf("lost media count or accepted overlapping storage: %v", err)
+			}
+			f.git("config", "--unset", "lfs.storage")
+			must(t, os.MkdirAll(filepath.Dir(file), 0700))
+			must(t, os.WriteFile(file, []byte("bad"), 0600))
+			check("size", false)
+			must(t, os.WriteFile(file, []byte("modified"), 0600))
+			check("SHA-256", false)
+			if err := r.Init(f.base); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+				t.Fatalf("init lost the cache diagnosis: %v", err)
+			}
+			must(t, os.WriteFile(file, []byte("original"), 0600))
+			f.init()
+			must(t, os.Remove(file))
+			must(t, r.CheckCheckout(f.base))
+			must(t, os.WriteFile(o.path(r.media()), []byte("modified"), 0600))
+			check("private Git LFS", false)
+		})
+	}
+}
+
 func TestResolveLFSStorage(t *testing.T) {
 	f := newFixture(t, "sha1")
 	r := f.repo
 	outside := filepath.Join(f.dir, "external cache")
 	for setting, want := range map[string]string{
-		"":          filepath.Join(r.CommonDir, "lfs"),
-		"alternate": filepath.Join(r.CommonDir, "alternate"),
-		outside:     outside,
+		"":              filepath.Join(r.CommonDir, "lfs"),
+		"alternate":     filepath.Join(r.CommonDir, "alternate"),
+		outside:         outside,
+		outside + "/":   outside,
+		outside + "/./": outside,
 	} {
 		if got, err := r.ResolveLFSStorage(setting); err != nil || got != want {
 			t.Errorf("resolve %q: got %q, %v, want %q", setting, got, err, want)
 		}
 	}
-	for _, bad := range []string{"../live", r.media(), r.Store, f.dir, "bad\nname", "bad\x00name"} {
+	for _, bad := range []string{
+		"../live", r.media(), r.Store, f.dir, "bad\nname", "bad\x00name", "bad\n/../cache",
+		r.Store + " ", r.media() + "/", ".", "objects/media", "refs/cache",
+	} {
 		if _, err := r.ResolveLFSStorage(bad); err == nil {
 			t.Errorf("accepted storage %q", bad)
 		}
+	}
+}
+
+func TestLFSStorageImportWithTrailingSlash(t *testing.T) {
+	if _, err := exec.LookPath("git-lfs"); err != nil {
+		t.Skip("Git LFS interoperability needs git-lfs")
+	}
+	for _, format := range []string{"sha1", "sha256"} {
+		t.Run(format, func(t *testing.T) {
+			f := newFixture(t, format)
+			const content = "asset in custom storage\n"
+			o := payload(content)
+			cache := filepath.Join(f.dir, "shared cache")
+			f.git("config", "lfs.storage", cache+"/")
+			pointer, err := (command{dir: f.root, input: []byte(content)}).run("lfs", "clean", "--", "asset.bin")
+			must(t, err)
+			if string(pointer) != string(o.pointer()) || string(read(t, o.path(cache))) != content {
+				t.Fatal("unexpected Git LFS clean output or cache location")
+			}
+			f.write(".gitattributes", "*.bin filter=lfs -text\n")
+			f.write("asset.bin", string(pointer))
+			f.git("add", ".")
+			f.git("commit", "-qm", "pointer with custom storage")
+			f.discover()
+			f.init()
+			must(t, os.Remove(o.path(cache)))
+			must(t, f.repo.Verify(f.base))
+			if string(read(t, filepath.Join(f.root, "asset.bin"))) != string(pointer) {
+				t.Fatal("import replaced the live pointer")
+			}
+		})
 	}
 }
 

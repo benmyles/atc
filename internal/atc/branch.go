@@ -160,10 +160,16 @@ func (p *proposal) checkBranchScope(s *State) error {
 func (p *proposal) branchReplay(s *State, operation string) gitstore.BranchReplay {
 	spec := gitstore.BranchReplay{Base: p.Base, Integration: p.Integration, Members: s.members()}
 	for _, item := range p.Branch {
-		msg := fmt.Sprintf("Restack task %d on task %d\n\nATC-Task: %d.%d\nATC-Worker: %s\nATC-Operation: %s", item.Task, item.Parent, item.Task, item.Number, p.Worker, operation)
+		msg := item.checkpoint(p, operation).gitMessage()
 		spec.Steps = append(spec.Steps, gitstore.BranchStep{Task: item.Task, Parent: item.Parent, OldParent: item.OldParent, Message: msg})
 	}
 	return spec
+}
+
+func (item branchChange) checkpoint(p *proposal, operation string) Checkpoint {
+	return Checkpoint{Task: item.Task, Number: item.Number, Tree: item.Tree,
+		ParentTask: item.Parent, Base: p.Base, Source: item.Source, Paths: item.Paths, Action: p.Action,
+		Operation: operation, Message: fmt.Sprintf("Restack task %d on task %d", item.Task, item.Parent), Worker: p.Worker}
 }
 
 func (a *App) planBranch(s *State, anchors []int, p *proposal) error {
@@ -220,9 +226,10 @@ func (a *App) buildBranch(s *State, it *intent) error {
 		if err := a.repo.Pin(t.Tip); err != nil {
 			return err
 		}
-		it.Restacked = append(it.Restacked, Checkpoint{Task: t.ID, Number: item.Number, Commit: t.Tip, Tree: item.Tree, Previous: t.ParentTip,
-			Parent: t.ParentTip, ParentTask: t.Parent, Base: p.Base, Source: item.Source, Paths: item.Paths, Action: p.Action,
-			Operation: it.ID, Message: fmt.Sprintf("Restack task %d on task %d", t.ID, t.Parent), Worker: p.Worker, At: now(), Members: taskMembers(s, t.ID)})
+		cp := item.checkpoint(p, it.ID)
+		cp.Commit, cp.Previous, cp.Parent = t.Tip, t.ParentTip, t.ParentTip
+		cp.At, cp.Members = now(), taskMembers(s, t.ID)
+		it.Restacked = append(it.Restacked, cp)
 		fault("restack-member-pinned")
 	}
 	it.Integration = result.Integration
@@ -243,7 +250,7 @@ func (it *intent) validBranchEntries(s *State) bool {
 	for i, cp := range it.Restacked {
 		item := it.Plan.Branch[i]
 		if cp.Task != item.Task || cp.Number != item.Number || cp.Source != item.Source || cp.Tree != item.Tree ||
-			cp.Action != "restack" || cp.Worker != it.Plan.Worker || cp.Session != "" || cp.Commit == "" || cp.Parent != tips[item.Parent] ||
+			cp.Action != "restack" || cp.Worker != it.Plan.Worker || cp.Session != "" || cp.At <= 0 || cp.Commit == "" || cp.Parent != tips[item.Parent] ||
 			cp.Message != fmt.Sprintf("Restack task %d on task %d", item.Task, item.Parent) ||
 			cp.Operation != it.ID || cp.Base != it.Plan.Base || cp.ParentTask != item.Parent || cp.Parent != cp.Previous || !slices.Equal(cp.Paths, item.Paths) {
 			return false

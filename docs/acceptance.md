@@ -7,9 +7,31 @@ to executable evidence. The [operator guide](operator.md) describes the
 supported interface. The [performance report](performance.md) separates
 toolchain measurements from the [live application study](study.md).
 
-The current candidate is 0.2.6, schema 3. It includes post-study changes.
+The current candidate is 0.2.7, schema 3. It includes post-study changes.
 The two live builds that completed ports were 0.1.1 and 0.2.0. The
 [per-run data](study.csv) retains failures, partial usage and elapsed time.
+
+## Operations and LFS regressions · 0.2.7
+
+The [operational exercises](operations-usability.md) cover partial saves,
+two required profiles, a restore across mounts and an inbox decision.
+Run targeted checks for interrupted moves, changed attribute rules,
+retained evidence, delivery destinations and installer recovery with
+the following commands. The broader race suite remains necessary.
+
+```sh
+go test -race -count=1 ./internal/atc -run 'Test(MoveSourceDisappearsInsideTransaction|CheckpointWatchesOnlyRelevantCopySources|NextQuestionBeforeStart|RecoveryRechecksDispatchBeforeReopening|RestoredActiveStatusCannotHideLatestFailure|EmptyExplicit)'
+go test -race -count=1 ./internal/gitstore -run 'Test(LFSTreeAttributeBatches|ResolveLFSStorage|LFSStorageImportWithTrailingSlash)'
+go test -race -count=1 ./internal/delivery -run 'TestPublish(RejectsReplacedLocalLFSEndpoint|ChecksVersionedLFSEndpointBeforeEachWrite|RejectsRemoteBranchAliases)'
+go test -race -count=1 ./internal/runner -run 'Test(WarmInstallerRequiresWorkingDirectory|MissingOrPartialSupervisorReportRemainsAmbiguous|LogProtectionAcrossCommands)'
+go test -race -count=1 ./internal/clients -run 'Test(NativeWriteRetainsOriginThroughLFSCleaning|DroidMessageMatchesEquivalentInputs|ManualHookShellSyntax)'
+```
+
+The local delivery exercise used a loopback LFS batch service with
+both Git object formats. The ten cases covered successful publication
+with and without the pre-push hook, refused and partial uploads, and a
+rejected ref update after media transfer. It leaves hosted provider
+behavior, credentials and lock policies untested.
 
 ## Agent guidance and workflow regressions · 0.2.6
 

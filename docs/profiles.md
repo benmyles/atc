@@ -148,8 +148,9 @@ This runner executes **trusted code** under your account. A command can still
 open absolute paths, contact services or share external state. Run untrusted
 work in an independently managed sandbox. Avoid passing passwords or tokens.
 The private log masks literal values of explicitly forwarded settings with
-sensitive names such as `API_KEY`, `PASSWORD` and `ACCESS_TOKEN`. Transformed
-values or private data printed by tools may still enter the log.
+sensitive names such as `API_KEY`, `PASSWORD` and `ACCESS_TOKEN`, including values
+split across log writes. Transformed values or private data printed by
+tools may still enter the log.
 
 ## Reuse and validation
 
@@ -160,7 +161,10 @@ and modes, platform and earlier prepare steps. Different check profiles can
 share the same installer. The runner checks the current on-disk marker and
 the identities, modes, sizes and timestamps of installed files. Changing a
 lockfile from A to B and back to A requires reinstalling A. Missing or changed
-outputs invalidate the marker. Preparation may write only its declared outputs
+outputs invalidate the marker. A previously successful installer still
+needs its working directory on a warm run. Tool selection and effective
+toolchain settings also contribute to the verification identity.
+Preparation may write only its declared outputs
 inside the checkout. Compiler caches can change during the check.
 
 ATC compares Git metadata and tracked file contents, modes and filesystem

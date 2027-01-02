@@ -2,11 +2,53 @@ package atc
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestRestorePreviewRefusesSeparateBindMounts(t *testing.T) {
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil {
+		t.Skip("bubblewrap unavailable")
+	}
+	d := newLab(t, policy)
+	d.init()
+	d.start("A", 1)
+	const path = "port/asset"
+	d.commit("A", path, "one\n")
+	d.commit("A", path, "two\n")
+	plan := d.ok("restore", "1.1", "--preview")["plan"].(string)
+	for _, mount := range []string{d.state, filepath.Join(d.root, "port"), filepath.Join(d.root, path)} {
+		run := func(args ...string) *exec.Cmd {
+			flags := []string{"--die-with-parent", "--unshare-user", "--ro-bind", "/", "/", "--dev", "/dev", "--bind", d.base, d.base, "--bind", mount, mount, "--"}
+			cmd := exec.Command(bwrap, append(flags, args...)...)
+			cmd.Dir, cmd.Env = d.root, d.env
+			return cmd
+		}
+		if err := run("true").Run(); err != nil {
+			t.Skipf("unprivileged bind mounts unavailable: %v", err)
+		}
+		for _, action := range [][]string{{"--preview"}, {"--apply", plan}} {
+			cmd := run(append([]string{d.bin, "--json", "restore", "1.1"}, action...)...)
+			out, err := cmd.Output()
+			var result M
+			if err == nil || cmd.ProcessState.ExitCode() != coordination || json.Unmarshal(out, &result) != nil {
+				t.Fatalf("expected early mount refusal for %q %q: %v %s", mount, action[0], err, out)
+			}
+			historyHint(t, result, path, "one mount", "bind mount", "ATC_STATE_DIR")
+		}
+	}
+	if _, err := os.Stat(filepath.Join(d.state, "restore")); !os.IsNotExist(err) || d.get(path) != "two\n" || d.ok("status")["pending"] != "" {
+		t.Fatal("mount refusal left a journal, reservation or live change")
+	}
+	d.assertGen(2)
+	d.ok("restore", "1.1", "--apply", plan)
+	d.assertGen(3)
+}
 
 func TestRecoveryChecksUnwrittenRestoreInputs(t *testing.T) {
 	for _, change := range []string{"content", "identity", "attributes"} {

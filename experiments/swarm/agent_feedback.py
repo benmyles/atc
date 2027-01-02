@@ -93,6 +93,22 @@ def issues(item):
     return hits
 
 
+# Extra observations for isolated sessions only. Match flags within their
+# own invocation, stopping at a literal path separator or command boundary.
+INDIVIDUAL_FLAGS = {
+    "restore_preview": ("restore", "preview"),
+    "restore_apply": ("restore", "apply"),
+    "inbox_continuation": ("inbox", "after"),
+    "resource_release": ("release", "resource"),
+    "historical_check": ("check", "checkpoint"),
+}
+INDIVIDUAL_PATTERNS = {
+    name: re.compile(PREFIX + verb + r"\b(?:[ \t]+(?!--(?:\s|$))[^\s;&|]+)*"
+                     + r"[ \t]+--" + flag + r"""(?=[=\s;&|'"]|$)""")
+    for name, (verb, flag) in INDIVIDUAL_FLAGS.items()
+}
+
+
 def individual_signals(item):
     """Additional observations only for the separate single-session exercise."""
     hits = issues(item)
@@ -100,6 +116,11 @@ def individual_signals(item):
         return hits
     command = item["command"]
     output = item.get("aggregated_output", "")
+    hits.update(name for name, pattern in INDIVIDUAL_PATTERNS.items() if pattern.search(command))
+    if ({"restore_preview", "restore_apply"} & hits and "atc_diagnostic" in hits
+            and ("restore state and checkout must be on one mount" in output
+                 or "restore requires the checkout, target and private state on one mount" in output)):
+        hits.add("restore_mount_refused")
     if "atc_diagnostic" in hits and (
         "unexpected arguments for read" in output or "Read one file per call" in output
     ):

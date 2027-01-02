@@ -17,6 +17,7 @@ import (
 
 	"github.com/benmyles/atc/skills"
 	"golang.org/x/sys/unix"
+	"mvdan.cc/sh/v3/syntax"
 )
 
 var roles = []string{"atc-lead/SKILL.md", "atc-worker/SKILL.md"}
@@ -434,6 +435,46 @@ func hookHost(args []string) string {
 	return ""
 }
 
+func hookCommand(host, command string) bool {
+	matches := func(args []string) bool {
+		for i, arg := range args {
+			if arg != "hook" || i+1 == len(args) {
+				continue
+			}
+			target := hookHost(args[i+1:])
+			// A direct atc hook with a variable host may still be active.
+			if target == host || target == "" && i > 0 && filepath.Base(args[i-1]) == "atc" {
+				return true
+			}
+		}
+		return false
+	}
+	// Preserve detection of commands embedded in a wrapper's quoted script.
+	if matches(strings.FieldsFunc(command, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("'\";&|()", r)
+	})) {
+		return true
+	}
+	// Resolve continued lines, adjacent quoted words and redirections
+	// without evaluating a command from the user's settings.
+	script, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil {
+		return false
+	}
+	found := false
+	syntax.Walk(script, func(n syntax.Node) bool {
+		if call, ok := n.(*syntax.CallExpr); ok && !found {
+			args := make([]string, len(call.Args))
+			for i, word := range call.Args {
+				args[i] = literal(word)
+			}
+			found = matches(args)
+		}
+		return !found
+	})
+	return found
+}
+
 // Inspect hook commands in decoded settings. A manual edit can leave
 // just one active group, with different quoting, spaces or a client
 // alias. Free-form descriptions outside the hooks must not stop removal.
@@ -454,15 +495,8 @@ func manualHandler(host, path string, data []byte) bool {
 		case []any:
 			return slices.ContainsFunc(item, visit)
 		case map[string]any:
-			if command, ok := item["command"].(string); ok {
-				args := strings.FieldsFunc(command, func(r rune) bool {
-					return unicode.IsSpace(r) || strings.ContainsRune("'\";&|()", r)
-				})
-				for i, arg := range args {
-					if arg == "hook" && hookHost(args[i+1:]) == host {
-						return true
-					}
-				}
+			if command, ok := item["command"].(string); ok && hookCommand(host, command) {
+				return true
 			}
 			for _, child := range item {
 				if visit(child) {
